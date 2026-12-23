@@ -55,6 +55,8 @@ pub mod reason {
     /// Event reasons of spec.evict.
     pub const EVICTED: &str = "Evicted";
     pub const EVICTION_BLOCKED: &str = "EvictionBlocked";
+    /// Event reason once a volume without a tiebreaker got one.
+    pub const TIEBREAKER_ADDED: &str = "TiebreakerAdded";
     /// PeerUnreachable reasons, from the stuck side's probe of the peer.
     pub const PEERS_REACHABLE: &str = "PeersReachable";
     pub const FIREWALL: &str = "Firewall";
@@ -592,6 +594,9 @@ fn all_up(
     }
 }
 
+/// In the Ready message: DRBD itself is fine until a node goes.
+const NO_TIEBREAKER: &str = "no tiebreaker: losing either node freezes IO";
+
 /// `aggregate` with agent reachability (an unreachable node's entries
 /// count as unknown) and the split pairs latched so far.
 pub fn aggregate_nodes(
@@ -625,7 +630,7 @@ pub fn aggregate_nodes(
     let gap = parts.join("; ");
     let with_errors = |m: String| join_errors(m, &errors);
     let initialized_before = was_ready || status.is_some_and(|s| s.initialized_at.is_some());
-    let (phase, ready, degraded) = if parts.is_empty() {
+    let (phase, mut ready, degraded) = if parts.is_empty() {
         all_up(size_bytes, usable_bytes, initialized_before, &errors)
     } else {
         let why = if !g.unreachable.is_empty() {
@@ -661,6 +666,13 @@ pub fn aggregate_nodes(
             )
         }
     };
+    if phase == VolumePhase::Ready && crate::evict::lacks_tiebreaker(assignment) {
+        ready.message = if ready.message.is_empty() {
+            NO_TIEBREAKER.to_owned()
+        } else {
+            format!("{NO_TIEBREAKER}; {}", ready.message)
+        };
+    }
     Summary {
         phase,
         ready,
@@ -1466,7 +1478,7 @@ async fn evict_step(
         .is_some_and(|s| s.initialized_at.is_some())
         || memory.initialized.contains_key(&uid);
     let fresh = |n: &str| ctx.stores.agent_fresh(n);
-    let snapshot = (!v.spec.evict.is_empty())
+    let snapshot = (!v.spec.evict.is_empty() || crate::evict::lacks_tiebreaker(a))
         .then(|| snapshot_in_progress(ctx.stores, &name))
         .flatten();
     let step = crate::evict::decide(&crate::evict::Input {
@@ -1476,9 +1488,11 @@ async fn evict_step(
         entries,
         initialized,
         split_brain: summary.split_brain.status == TRUE,
+        ready: summary.phase == VolumePhase::Ready,
         snapshot_in_progress: snapshot.as_deref(),
         fresh: &fresh,
         node_exists: &|n| ctx.stores.node(n).is_some(),
+        cordoned: &|n| ctx.stores.cordoned(n),
         views: &placing.views,
         live_nodes: &placing.live_nodes,
         used: &placing.used,
@@ -1548,6 +1562,32 @@ async fn evict_step(
             Outcome::Unknown => reserve_unknown(memory, placing, v, next),
             Outcome::Rejected => {}
         },
+        crate::evict::Step::AddTiebreaker { node, next } => {
+            add_tiebreaker(ctx, memory, placing, api, v, &node, next).await;
+        }
+    }
+}
+
+async fn add_tiebreaker(
+    ctx: &Ctx<'_>,
+    memory: &mut Memory,
+    placing: &mut Placing,
+    api: &Api<Volume>,
+    v: &Volume,
+    node: &str,
+    next: Assignment,
+) {
+    let name = v.name_any();
+    match write_assignment(api, v, &next).await {
+        Outcome::Applied => {
+            placing.used.add(&next);
+            memory.remember(v, next);
+            info!(volume = name, node, "missing tiebreaker added");
+            let event = format!("tiebreaker of {name} added on {node}");
+            crate::event(ctx.client, v, reason::TIEBREAKER_ADDED, &event).await;
+        }
+        Outcome::Unknown => reserve_unknown(memory, placing, v, next),
+        Outcome::Rejected => {}
     }
 }
 

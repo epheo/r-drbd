@@ -127,6 +127,10 @@ impl Stores {
         out
     }
 
+    pub fn cordoned(&self, node: &str) -> bool {
+        self.node(node).is_some_and(|n| cordoned(&n))
+    }
+
     /// Objects sorted by name, so passes and allocation are deterministic.
     pub fn sorted<K>(store: &Store<K>) -> Vec<Arc<K>>
     where
@@ -137,6 +141,13 @@ impl Stores {
         all.sort_by_key(|o| o.name_any());
         all
     }
+}
+
+fn cordoned(node: &Node) -> bool {
+    node.spec
+        .as_ref()
+        .and_then(|s| s.unschedulable)
+        .unwrap_or(false)
 }
 
 /// Node Ready condition is True.
@@ -153,6 +164,11 @@ pub const LEASE_STALE: Duration = Duration::from_secs(model::keys::LEASE_STALE_S
 /// A poisoned lock only means a panic elsewhere; the map stays usable.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// For `drive`: every update of the kind wakes the passes.
+fn any<K>() -> Option<fn(&K) -> bool> {
+    None
 }
 
 /// Starts the five reflectors; the future only resolves when one of them
@@ -190,10 +206,10 @@ pub fn start(
         let c = client;
         async move {
             tokio::select! {
-                e = drive(Api::<Pool>::all(c.clone()), pw, tx1, "pools", |_| {}, None) => e,
-                e = drive(Api::<Volume>::all(c.clone()), vw, tx2, "volumes", |_| {}, None) => e,
-                e = drive(Api::<Snapshot>::all(c.clone()), sw, tx3, "snapshots", |_| {}, None) => e,
-                e = drive(Api::<Node>::all(c), nw, tx4, "nodes", slim_node, Some(node_ready)) => e,
+                e = drive(Api::<Pool>::all(c.clone()), pw, tx1, "pools", |_| {}, any()) => e,
+                e = drive(Api::<Volume>::all(c.clone()), vw, tx2, "volumes", |_| {}, any()) => e,
+                e = drive(Api::<Snapshot>::all(c.clone()), sw, tx3, "snapshots", |_| {}, any()) => e,
+                e = drive(Api::<Node>::all(c), nw, tx4, "nodes", slim_node, Some(node_facts)) => e,
                 e = drive_leases(lease_api, lw, tx, renewals, lease_stale) => e,
             }
         }
@@ -201,8 +217,7 @@ pub fn start(
     (stores, fut)
 }
 
-/// Only the Ready condition and the name of a Node are read; images and
-/// the rest are dropped to keep the cache small.
+/// Images and the other bulk no pass reads are dropped to keep the cache small.
 fn slim_node(node: &mut Node) {
     if let Some(status) = node.status.as_mut() {
         status.images = None;
@@ -212,17 +227,23 @@ fn slim_node(node: &mut Node) {
     }
 }
 
+/// What a Node update must change to wake the passes: Ready and the cordon.
+fn node_facts(node: &Node) -> (bool, bool) {
+    (node_ready(node), cordoned(node))
+}
+
 /// `watched`: an update wakes the passes only when it changes this value;
 /// None wakes on every update. Adds and deletes always wake.
-async fn drive<K>(
+async fn drive<K, V>(
     api: Api<K>,
     writer: Writer<K>,
     tx: Arc<watch::Sender<u64>>,
     kind: &'static str,
     slim: fn(&mut K),
-    watched: Option<fn(&K) -> bool>,
+    watched: Option<fn(&K) -> V>,
 ) -> Error
 where
+    V: PartialEq + Clone + Send,
     K: Resource + Clone + DeserializeOwned + Debug + Send + Sync + 'static,
     K::DynamicType: Default + Eq + Hash + Clone + Send + Sync,
 {
@@ -234,7 +255,7 @@ where
         })
         .reflect(writer);
     let mut stream = std::pin::pin!(stream);
-    let mut last: HashMap<String, bool> = HashMap::new();
+    let mut last: HashMap<String, V> = HashMap::new();
     while let Some(event) = stream.next().await {
         match event {
             Ok(event) => {
@@ -250,9 +271,9 @@ where
 
 /// Whether a watch event wakes the passes; `last` holds the watched value
 /// per object.
-fn wakes<K: Resource>(
-    last: &mut HashMap<String, bool>,
-    watched: Option<fn(&K) -> bool>,
+fn wakes<K: Resource, V: PartialEq + Clone>(
+    last: &mut HashMap<String, V>,
+    watched: Option<fn(&K) -> V>,
     event: &watcher::Event<K>,
 ) -> bool {
     match event {
@@ -270,7 +291,7 @@ fn wakes<K: Resource>(
         }
         watcher::Event::Apply(o) => watched.is_none_or(|f| {
             let now = f(o);
-            last.insert(o.name_any(), now) != Some(now)
+            last.insert(o.name_any(), now.clone()) != Some(now)
         }),
         watcher::Event::Delete(o) => {
             last.remove(&o.name_any());
@@ -387,16 +408,20 @@ mod tests {
     }
 
     #[test]
-    fn a_node_wakes_only_on_readiness_and_existence() {
+    fn a_node_wakes_only_on_readiness_cordon_and_existence() {
         use watcher::Event::{Apply, Delete, Init, InitApply, InitDone};
         let mut last = HashMap::new();
-        let w = Some(node_ready as fn(&Node) -> bool);
+        let w = Some(node_facts as fn(&Node) -> (bool, bool));
         let mut wakes = |e: watcher::Event<Node>| wakes(&mut last, w, &e);
         assert!(!wakes(Init));
         assert!(!wakes(InitApply(node("n1", "True", "a"))));
         assert!(wakes(InitDone));
         assert!(!wakes(Apply(node("n1", "True", "b"))), "label churn");
         assert!(wakes(Apply(node("n1", "False", "b"))));
+        let mut off = node("n1", "False", "b");
+        off.spec.get_or_insert_default().unschedulable = Some(true);
+        assert!(wakes(Apply(off)), "cordoned");
+        assert!(wakes(Apply(node("n1", "False", "b"))), "uncordoned");
         assert!(wakes(Apply(node("n2", "False", "a"))), "new node");
         assert!(wakes(Delete(node("n2", "False", "a"))));
         assert!(wakes(Apply(node("n2", "False", "a"))), "back after delete");
@@ -407,12 +432,12 @@ mod tests {
         assert!(wakes(Apply(node("n2", "False", "a"))));
         // Unwatched kinds wake on every update.
         let mut last = HashMap::new();
-        assert!(super::wakes::<Node>(
+        assert!(super::wakes::<Node, bool>(
             &mut last,
             None,
             &Apply(node("n1", "True", "a"))
         ));
-        assert!(super::wakes::<Node>(
+        assert!(super::wakes::<Node, bool>(
             &mut last,
             None,
             &Apply(node("n1", "True", "a"))

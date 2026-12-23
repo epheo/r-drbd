@@ -13,7 +13,7 @@ use ::csi::v1::{
     ControllerPublishVolumeRequest, ControllerUnpublishVolumeRequest, VolumeCapability,
 };
 use csi::tonic::{self, Code, Request};
-use k8s_openapi::api::core::v1::Event;
+use k8s_openapi::api::core::v1::{Event, Node};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
 use kube::{Api, Client};
 use model::condition::{self, types};
@@ -1356,7 +1356,8 @@ async fn evict_blocked_then_tiebreaker_takes_over() {
 
     // n1 catches up. Only the tiebreaker's node has a pool left: the
     // tiebreaker becomes diskful with its node id and port, and no node
-    // remains for a new tiebreaker.
+    // remains for a new tiebreaker while n2 is cordoned.
+    set_cordoned(&client, "n2", true).await;
     agents.insert("n1", a1.spawn_auto());
     let v = volume_where(&client, "rep", |v| role_of(v, "n2").is_none()).await;
     let a = v.spec.assignment.as_ref().unwrap();
@@ -1381,6 +1382,34 @@ async fn evict_blocked_then_tiebreaker_takes_over() {
         ev[0].message.as_deref(),
         Some("replica of rep moved from n2 to n3")
     );
+    volume_where(&client, "rep", |v| {
+        cond(v, types::READY).is_some_and(|c| c.message.contains("no tiebreaker"))
+    })
+    .await;
+
+    // A node is free again: the tiebreaker comes back.
+    set_cordoned(&client, "n2", false).await;
+    let v = volume_where(&client, "rep", |v| {
+        role_of(v, "n2") == Some(Role::Tiebreaker)
+            && phase_of(v) == VolumePhase::Ready
+            && cond(v, types::READY).is_some_and(|c| c.message.is_empty())
+    })
+    .await;
+    assert_eq!(role_of(&v, "n1"), Some(Role::Diskful));
+    assert_eq!(role_of(&v, "n3"), Some(Role::Diskful));
+    let ev = events_of(&client, "rep", "TiebreakerAdded").await;
+    assert_eq!(ev.len(), 1);
+}
+
+async fn set_cordoned(client: &Client, name: &str, cordoned: bool) {
+    Api::<Node>::all(client.clone())
+        .patch(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({ "spec": { "unschedulable": cordoned } })),
+        )
+        .await
+        .expect("cordon");
 }
 
 /// Waits for an EvictionBlocked Event with exactly `message`.

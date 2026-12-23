@@ -85,6 +85,8 @@ struct Case {
     entries: Vec<ReplicaStatus>,
     initialized: bool,
     split_brain: bool,
+    healthy: bool,
+    cordoned: Vec<&'static str>,
     snapshot: Option<&'static str>,
     stale: Vec<&'static str>,
     /// Nodes whose Node object is gone.
@@ -104,6 +106,8 @@ impl Case {
             a,
             initialized: true,
             split_brain: false,
+            healthy: true,
+            cordoned: Vec::new(),
             snapshot: None,
             stale: Vec::new(),
             gone: Vec::new(),
@@ -143,9 +147,11 @@ impl Case {
             entries: &self.entries,
             initialized: self.initialized,
             split_brain: self.split_brain,
+            ready: self.healthy,
             snapshot_in_progress: self.snapshot,
             fresh: &fresh,
             node_exists: &exists,
+            cordoned: &|n| self.cordoned.contains(&n),
             views: &views,
             live_nodes: &live,
             used: &self.used,
@@ -555,4 +561,59 @@ fn orphans() {
             { "op": "remove", "path": "/status/replicas/1" },
         ])
     );
+}
+
+/// n1 and n2 diskful, no tiebreaker, nothing to evict.
+fn without_tiebreaker() -> Case {
+    let mut c = Case::new(&[]);
+    c.a.replicas.retain(|r| r.role == Role::Diskful);
+    c.entries.retain(|e| e.node != "n3");
+    c.used = Used::from_assignments([&c.a]);
+    c
+}
+
+#[test]
+fn a_missing_tiebreaker_is_added() {
+    let c = without_tiebreaker();
+    let Step::AddTiebreaker { node, next } = c.decide() else {
+        panic!("{:?}", c.decide());
+    };
+    // n4 has a Pool of the tier, n3 and n5 have none.
+    assert_eq!(node, "n3");
+    assert_eq!(next.replicas.len(), 3);
+    assert_eq!(next.replicas[..2], c.a.replicas[..]);
+    assert_eq!(next.replicas[2], rep("n3", 2, 11000, Role::Tiebreaker));
+
+    // One that has it, and a local volume, need nothing.
+    assert_eq!(Case::new(&[]).decide(), Step::Idle);
+    let mut local = without_tiebreaker();
+    local.spec.replicas = 1;
+    local.a.replicas.truncate(1);
+    assert_eq!(local.decide(), Step::Idle);
+}
+
+#[test]
+fn a_missing_tiebreaker_waits() {
+    type Change = fn(&mut Case);
+    let cases: [(&str, Change); 5] = [
+        ("not Ready", |c| c.healthy = false),
+        ("split brain", |c| c.split_brain = true),
+        ("resolve pending", |c| {
+            c.spec.resolve = Some(Resolve {
+                survivor: "n1".into(),
+            });
+        }),
+        ("snapshot round", |c| c.snapshot = Some("s1")),
+        ("no free node", |c| {
+            c.ready.truncate(4);
+            c.cordoned = vec!["n3"];
+            // Its agent still holds an old replica.
+            c.entries.push(tb("n4"));
+        }),
+    ];
+    for (what, change) in cases {
+        let mut c = without_tiebreaker();
+        change(&mut c);
+        assert_eq!(c.decide(), Step::Idle, "{what}");
+    }
 }
