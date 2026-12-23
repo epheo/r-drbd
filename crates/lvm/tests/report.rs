@@ -7,7 +7,7 @@ const LVS: &str = r#"  {
               "lv": [
                   {"lv_name":"pvc-1", "lv_path":"/dev/vg1/pvc-1", "lv_size":"1073741824", "segtype":"thin", "pool_lv":"thin", "lv_active_locally":"1", "lv_device_open":"1", "zero":"1", "data_percent":"0.00", "chunk_size":"0"},
                   {"lv_name":"pvc-1+s", "lv_path":"/dev/vg1/pvc-1+s", "lv_size":"1073741824", "segtype":"thin", "pool_lv":"thin", "lv_active_locally":"0", "lv_device_open":"-1", "zero":"1", "data_percent":"", "chunk_size":"0"},
-                  {"lv_name":"thin", "lv_path":"", "lv_size":"268435456000", "segtype":"thin-pool", "pool_lv":"", "lv_active_locally":"1", "lv_device_open":"1", "zero":"0", "data_percent":"25.50", "chunk_size":"65536", "metadata_percent":"81.20", "lv_health_status":"out_of_data"}
+                  {"lv_name":"thin", "lv_path":"", "lv_size":"268435456000", "segtype":"thin-pool", "pool_lv":"", "lv_active_locally":"1", "lv_device_open":"1", "zero":"0", "data_percent":"25.50", "chunk_size":"65536", "metadata_percent":"81.20", "lv_health_status":"out_of_data", "lv_metadata_size":"71303168"}
               ]
           }
       ]
@@ -52,6 +52,7 @@ fn lvs_rows() {
             zeroing: true,
             data_used: rows[0].data_used,
             chunk_bytes: 0,
+            metadata_bytes: 0,
             metadata_used: None,
             health: String::new(),
         }
@@ -61,6 +62,7 @@ fn lvs_rows() {
     let pool = &rows[2];
     assert!(pool.thin_pool && !pool.zeroing && pool.pool.is_none());
     assert_eq!(pool.chunk_bytes, 65_536);
+    assert_eq!(pool.metadata_bytes, 71_303_168);
     let meta = pool.metadata_used.unwrap();
     assert!(meta.above(81) && !meta.above(82));
     assert_eq!(meta.to_string(), "81.20");
@@ -256,18 +258,6 @@ const PVS_ALL: &str = r#"  {
   }
 "#;
 
-const THIN_POOLS: &str = r#"  {
-      "report": [
-          {
-              "lv": [
-                  {"lv_name":"thin", "segtype":"thin-pool", "lv_size":"4148166656", "lv_metadata_size":"71303168", "chunk_size":"65536"},
-                  {"lv_name":"pvc-1", "segtype":"thin", "lv_size":"1073741824", "lv_metadata_size":"", "chunk_size":"0"}
-              ]
-          }
-      ]
-  }
-"#;
-
 #[test]
 fn devices_mode_reports() {
     let vgs = report::parse_vgs_all(VGS_ALL).unwrap();
@@ -290,15 +280,6 @@ fn devices_mode_reports() {
         (pvs[1].name.as_str(), pvs[1].vg.as_deref()),
         ("/dev/vdd", None)
     );
-
-    let lvs = report::parse_thin_pools(THIN_POOLS).unwrap();
-    assert!(lvs[0].thin_pool);
-    assert_eq!(
-        (lvs[0].size_bytes, lvs[0].metadata_bytes, lvs[0].chunk_bytes),
-        (4_148_166_656, 71_303_168, 65_536)
-    );
-    assert!(!lvs[1].thin_pool);
-    assert_eq!(lvs[1].metadata_bytes, 0);
 
     let e = report::parse_vgs_all(&VGS_ALL.replace(
         r#""vg_missing_pv_count":"0""#,

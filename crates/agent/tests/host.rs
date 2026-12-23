@@ -169,7 +169,7 @@ async fn lvm_lifecycle() {
     assert_enabled();
     let lvm = lvm();
     clean(&lvm, "rw-l-a").await;
-    let cap = lvm.probe_pool(VG, THIN).await.unwrap();
+    let cap = agent::storage::pool_capacity(&lvm.lvs(VG).await.unwrap(), THIN).unwrap();
     println!("pool: {cap:?}");
     assert!(cap.total_bytes > 0 && cap.chunk_bytes > 0 && cap.free_bytes <= cap.total_bytes);
 

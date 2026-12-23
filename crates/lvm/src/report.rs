@@ -1,6 +1,6 @@
 //! Parsers for the JSON reports of [`crate::cmd::lvs`], [`crate::cmd::lv_tags`],
-//! [`crate::cmd::vgs`], and the devices mode reports [`crate::cmd::vgs_all`],
-//! [`crate::cmd::pvs_all`] and [`crate::cmd::thin_pools`].
+//! [`crate::cmd::vgs`], and the devices mode reports [`crate::cmd::vgs_all`]
+//! and [`crate::cmd::pvs_all`].
 
 use std::collections::HashMap;
 
@@ -22,6 +22,8 @@ pub struct Lv {
     /// Used share of a thin pool's data; `None` while the pool is inactive.
     pub data_used: Option<Percent>,
     pub chunk_bytes: u64,
+    /// Size of a thin pool's metadata; 0 for any other LV.
+    pub metadata_bytes: u64,
     /// Used share of a thin pool's metadata; `None` while inactive.
     pub metadata_used: Option<Percent>,
     /// Empty when healthy, else LVM's word for it (failed, out_of_data, ...).
@@ -52,16 +54,6 @@ pub struct Pv {
     pub name: String,
     /// `None` for an orphan PV.
     pub vg: Option<String>,
-}
-
-/// One LV of [`crate::cmd::thin_pools`]; sizes are 0 where LVM has none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PoolLv {
-    pub name: String,
-    pub thin_pool: bool,
-    pub size_bytes: u64,
-    pub metadata_bytes: u64,
-    pub chunk_bytes: u64,
 }
 
 /// A percentage as LVM prints it: `digits / 10^scale` percent.
@@ -188,6 +180,8 @@ struct RawLv {
     metadata_percent: String,
     #[serde(default)]
     lv_health_status: String,
+    #[serde(default)]
+    lv_metadata_size: String,
 }
 
 #[derive(Deserialize)]
@@ -216,15 +210,6 @@ struct PvSection {
 struct RawPv {
     pv_name: String,
     vg_name: String,
-}
-
-#[derive(Deserialize)]
-struct RawPoolLv {
-    lv_name: String,
-    segtype: String,
-    lv_size: String,
-    lv_metadata_size: String,
-    chunk_size: String,
 }
 
 // Field names are LVM's report keys.
@@ -321,6 +306,10 @@ pub fn parse_lvs(json: &str) -> Result<Vec<Lv>, ReportError> {
                 open: c.flag("lv_device_open", &r.lv_device_open)?,
                 zeroing: c.flag("zero", &r.zero)?,
                 data_used,
+                metadata_bytes: match r.lv_metadata_size.as_str() {
+                    "" => 0,
+                    v => c.bytes("lv_metadata_size", v)?,
+                },
                 metadata_used,
                 health: r.lv_health_status,
                 thin_pool: r.segtype == "thin-pool",
@@ -374,36 +363,6 @@ pub fn parse_pvs(json: &str) -> Result<Vec<Pv>, ReportError> {
             vg: Some(r.vg_name).filter(|v| !v.is_empty()),
         })
         .collect())
-}
-
-/// Empty sizes (an LV without metadata) read as 0.
-pub fn parse_thin_pools(json: &str) -> Result<Vec<PoolLv>, ReportError> {
-    const R: &str = "lvs";
-    let d: Doc<LvSection<RawPoolLv>> = doc(R, json)?;
-    d.report
-        .into_iter()
-        .flat_map(|s| s.lv)
-        .map(|r| {
-            let c = Ctx {
-                report: R,
-                object: &r.lv_name,
-            };
-            let opt = |field, v: &str| {
-                if v.is_empty() {
-                    Ok(0)
-                } else {
-                    c.bytes(field, v)
-                }
-            };
-            Ok(PoolLv {
-                thin_pool: r.segtype == "thin-pool",
-                size_bytes: c.bytes("lv_size", &r.lv_size)?,
-                metadata_bytes: opt("lv_metadata_size", &r.lv_metadata_size)?,
-                chunk_bytes: opt("chunk_size", &r.chunk_size)?,
-                name: r.lv_name,
-            })
-        })
-        .collect()
 }
 
 /// Tags per LV name; an LV without tags maps to an empty list.
