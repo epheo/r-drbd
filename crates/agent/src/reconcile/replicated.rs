@@ -1819,10 +1819,9 @@ impl Reconciler {
             && now < r.next
         {
             return Ok(Some(format!(
-                "adjust {name} does not converge: drbdadm plans the same commands after each adjust ({}); tried {} times, next in {} s",
+                "adjust {name} does not converge: drbdadm plans the same commands after each adjust ({}); tried {} times",
                 planned.lines().next().unwrap_or_default(),
-                r.times,
-                (r.next - now).as_secs()
+                r.times
             )));
         }
         tracing::info!(volume = name, planned, "adjusting");

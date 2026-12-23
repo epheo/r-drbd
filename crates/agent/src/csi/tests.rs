@@ -385,6 +385,8 @@ async fn stage_other_fs_is_failed_precondition() {
 async fn stage_is_idempotent() {
     let env = Env::new("stage-idem");
     findmnt(&env.x, &env.path("staging"), true);
+    env.x
+        .expect_s(&["xfs_growfs", &env.path("staging")], ok(""));
     env.svc(Lookup::default())
         .stage(stage_req(&env, mount_cap("", &[])))
         .await
@@ -396,6 +398,8 @@ async fn stage_is_idempotent() {
 async fn stage_retry_succeeds_before_device_check() {
     let env = Env::new("stage-retry");
     findmnt(&env.x, &env.path("staging"), true);
+    env.x
+        .expect_s(&["xfs_growfs", &env.path("staging")], ok(""));
     let mut req = stage_req(&env, mount_cap("", &[]));
     req.publish_context.clear();
     env.svc(Lookup::default()).stage(req).await.unwrap();
@@ -1267,7 +1271,7 @@ fn marker_body_shape() {
 }
 
 #[tokio::test]
-async fn growfs_failure_still_stages() {
+async fn growfs_failure_is_retried_on_the_mounted_path() {
     let env = Env::new("growfs-fail");
     env.fs.set(Some("xfs"), false);
     let staging = env.path("staging");
@@ -1276,7 +1280,22 @@ async fn growfs_failure_still_stages() {
     env.x
         .expect_s(&["mount", "-t", "xfs", &env.dev, &staging], ok(""))
         .expect_s(&["xfs_growfs", &staging], code(1, "", "growfs failed"));
+    let e = stage_mount(&env).await.unwrap_err();
+    assert_eq!(e.code(), csi::tonic::Code::Unavailable);
+    assert!(e.message().contains("growfs failed"), "{}", e.message());
+    env.x.assert_done();
+
+    findmnt(&env.x, &staging, true);
+    env.x.expect_s(&["xfs_growfs", &staging], ok(""));
     stage_mount(&env).await.unwrap();
+    env.x.assert_done();
+
+    // Read-only: it could never grow.
+    findmnt(&env.x, &staging, true);
+    env.svc(Lookup::default())
+        .stage(stage_req(&env, mount_cap("", &["noatime", "ro"])))
+        .await
+        .unwrap();
     env.x.assert_done();
 }
 
@@ -1295,10 +1314,33 @@ async fn restored_uuid_failure_is_internal_and_unmarked() {
 }
 
 #[tokio::test]
-async fn half_done_restored_stage_is_not_success() {
+async fn half_done_restored_stage_starts_over() {
     // Staging already mounted from a stage cut short before the marker.
     let env = Env::new("fs-restored-half");
     env.fs.set(None, true);
+    let staging = env.path("staging");
+    findmnt(&env.x, &staging, true);
+    env.x.expect_s(&["umount", &staging], ok(""));
+    blkid(&env.x, &env.dev, ok("TYPE=xfs\n"));
+    uuid_steps(&env, ok(""));
+    mount_step(&env);
+    stage_mount(&env).await.unwrap();
+    env.x.assert_done();
+    assert_eq!(env.fs.writes().len(), 1);
+
+    // Once marked, the same mount is the idempotent success.
+    env.fs.set(Some("xfs"), true);
+    findmnt(&env.x, &staging, true);
+    env.x.expect_s(&["xfs_growfs", &staging], ok(""));
+    stage_mount(&env).await.unwrap();
+    env.x.assert_done();
+}
+
+#[tokio::test]
+async fn unproven_mount_without_a_marker_is_left_alone() {
+    let env = Env::new("fs-restored-unproven");
+    env.fs.set(None, true);
+    std::fs::remove_file(&env.dev).unwrap();
     findmnt(&env.x, &env.path("staging"), true);
     let e = stage_mount(&env).await.unwrap_err();
     assert_eq!(e.code(), csi::tonic::Code::FailedPrecondition);
@@ -1310,11 +1352,25 @@ async fn half_done_restored_stage_is_not_success() {
         )
     );
     env.x.assert_done();
+}
 
-    // Once marked, the same mount is the idempotent success.
-    env.fs.set(Some("xfs"), true);
-    findmnt(&env.x, &env.path("staging"), true);
-    stage_mount(&env).await.unwrap();
+#[tokio::test]
+async fn a_findmnt_that_failed_is_not_an_absent_mount() {
+    let env = Env::new("unstage-findmnt-fail");
+    let staging = env.path("staging");
+    env.x.expect_s(
+        &["findmnt", "-n", "-o", "MAJ:MIN", "--mountpoint", &staging],
+        code(1, "", "findmnt: cannot open /proc/self/mountinfo"),
+    );
+    let e = env
+        .svc(Lookup::default())
+        .unstage(NodeUnstageVolumeRequest {
+            volume_id: "pvc-1".into(),
+            staging_target_path: staging,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::Internal);
     env.x.assert_done();
 }
 

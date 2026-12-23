@@ -50,6 +50,9 @@ enum Role {
     },
 }
 
+/// The command never ran. Not 1, which `test` and findmnt answer with.
+const HOST_EXEC_FAILED: i32 = 125;
+
 /// The image carries only static binaries: each host command (lvm, mkfs,
 /// mount) re-execs this binary, which moves into the host's IPC and mount
 /// namespaces and execs the host's tool. The agent process itself stays in the
@@ -86,7 +89,11 @@ fn host_exec_prefix() -> Option<Vec<String>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if let Role::HostExec { ns, argv } = &cli.role {
-        return host_exec(ns, argv);
+        if let Err(e) = host_exec(ns, argv) {
+            eprintln!("host-exec: {e}");
+            std::process::exit(HOST_EXEC_FAILED);
+        }
+        return Ok(());
     }
     if let Role::Crds = cli.role {
         let list = serde_json::json!({
