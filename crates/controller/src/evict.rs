@@ -2,6 +2,7 @@
 //! The controller never fills the list itself; an operator or a human
 //! does, because only they know a node is fenced. One move per volume and
 //! pass: the first listed node by name that can act.
+//! With nothing to evict, a volume left without its tiebreaker gets one.
 
 use std::collections::BTreeSet;
 
@@ -18,6 +19,8 @@ pub struct Input<'a> {
     /// status.initializedAt is set.
     pub initialized: bool,
     pub split_brain: bool,
+    /// Phase Ready: every replica up, UpToDate and connected.
+    pub ready: bool,
     /// A Snapshot of this volume in Suspending or Taking: a node that
     /// joins now would ack Taking with a blank LV.
     pub snapshot_in_progress: Option<&'a str>,
@@ -26,6 +29,8 @@ pub struct Input<'a> {
     /// The core Node object exists; deleting it is the operator's proof
     /// that a node is dead for good.
     pub node_exists: &'a dyn Fn(&str) -> bool,
+    /// The Node is cordoned: on its way out, or in maintenance.
+    pub cordoned: &'a dyn Fn(&str) -> bool,
     /// Every Pool as placement sees it: `live` folds in `fresh`.
     pub views: &'a [placer::PoolView],
     /// Nodes placement may use (Ready, agent fresh), sorted.
@@ -43,7 +48,7 @@ impl std::fmt::Debug for Input<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// spec.evict is empty.
+    /// spec.evict is empty, and no tiebreaker to add.
     Idle,
     /// The node holds nothing and is not attached: drop it from spec.evict.
     Clear {
@@ -66,6 +71,11 @@ pub enum Step {
         /// The (node, pool) of a new diskful replica, for the reservation.
         diskful: Option<(String, String)>,
         event: String,
+    },
+    /// Write `next`: it adds the missing tiebreaker on `node`.
+    AddTiebreaker {
+        node: String,
+        next: Assignment,
     },
 }
 
@@ -185,21 +195,49 @@ fn diskful_precondition(i: &Input<'_>, node: &str) -> Option<String> {
     None
 }
 
+/// Two diskful replicas and no tiebreaker: losing either node freezes IO.
+pub fn lacks_tiebreaker(a: &Assignment) -> bool {
+    let count = |role| a.replicas.iter().filter(|r| r.role == role).count();
+    count(Role::Diskful) == 2 && count(Role::Tiebreaker) == 0
+}
+
+/// The tiebreaker no node was free for at placement or at an evict. Only
+/// on a Ready volume: a new peer never meets a resync or a lost quorum.
+fn missing_tiebreaker(i: &Input<'_>) -> Step {
+    if !i.ready || i.split_brain || i.spec.resolve.is_some() || i.snapshot_in_progress.is_some() {
+        return Step::Idle;
+    }
+    let live: Vec<String> = i
+        .live_nodes
+        .iter()
+        .filter(|n| !(i.cordoned)(n))
+        .cloned()
+        .collect();
+    let mut next = i.assignment.clone();
+    match add_tiebreaker(
+        &Input {
+            live_nodes: &live,
+            ..*i
+        },
+        &mut next,
+    ) {
+        Some(node) => Step::AddTiebreaker { node, next },
+        None => Step::Idle,
+    }
+}
+
 /// A tiebreaker for `next` when it has none and two diskful replicas:
 /// a live node with no entry, not being evicted.
 fn add_tiebreaker(i: &Input<'_>, next: &mut Assignment) -> Option<String> {
+    if i.spec.replicas != 2 || !lacks_tiebreaker(next) {
+        return None;
+    }
     let diskful: Vec<String> = next
         .replicas
         .iter()
         .filter(|r| r.role == Role::Diskful)
         .map(|r| r.node.clone())
         .collect();
-    if i.spec.replicas != 2
-        || diskful.len() != 2
-        || next.replicas.iter().any(|r| r.role == Role::Tiebreaker)
-    {
-        return None;
-    }
     let live: Vec<String> = i
         .live_nodes
         .iter()
@@ -338,12 +376,15 @@ fn move_tiebreaker(i: &Input<'_>, gone: &AssignedReplica) -> Step {
 /// the first Blocked, so its Event stays the same pass after pass; else the
 /// first Wait.
 pub fn decide(i: &Input<'_>) -> Step {
+    if i.spec.evict.is_empty() {
+        return missing_tiebreaker(i);
+    }
     let nodes: BTreeSet<&String> = i.spec.evict.iter().collect();
     let mut held = None;
     for node in nodes {
         let step = decide_node(i, node);
         match step {
-            Step::Move { .. } | Step::Clear { .. } => return step,
+            Step::Move { .. } | Step::Clear { .. } | Step::AddTiebreaker { .. } => return step,
             Step::Blocked { .. } if !matches!(held, Some(Step::Blocked { .. })) => {
                 held = Some(step);
             }
