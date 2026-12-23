@@ -331,8 +331,8 @@ link_is() { # link_is STATE: node1 and node2 both report the other so
 cut_link() {
     vm 1 nft add table inet r_drbd_ci
     vm 1 nft add chain inet r_drbd_ci in '{ type filter hook input priority -300; }'
-    vm 1 nft add rule inet r_drbd_ci in ip saddr "$(vm_ip 2)" tcp dport 7000-7999 drop
-    vm 1 nft add rule inet r_drbd_ci in ip saddr "$(vm_ip 2)" tcp sport 7000-7999 drop
+    vm 1 nft add rule inet r_drbd_ci in ip saddr "$(vm_ip 2)" tcp dport 11000-11999 drop
+    vm 1 nft add rule inet r_drbd_ci in ip saddr "$(vm_ip 2)" tcp sport 11000-11999 drop
 }
 mend_link() { vm 1 nft delete table inet r_drbd_ci; }
 # Read below DRBD: a Secondary does not open.
