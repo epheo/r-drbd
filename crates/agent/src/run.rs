@@ -830,7 +830,8 @@ impl Signals {
 }
 
 /// Creates the res dir and, when DRBD is configured on the host, the include
-/// file; an existing include file is never overwritten.
+/// file; an existing include file is never overwritten, unless it is empty:
+/// a write cut short, without which drbdadm knows no resource.
 pub(crate) fn prepare_host(res_dir: &Path, drbd_dir: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(res_dir)
         .map_err(|e| Error::io(format!("create {}", res_dir.display()), e))?;
@@ -838,9 +839,11 @@ pub(crate) fn prepare_host(res_dir: &Path, drbd_dir: &Path) -> Result<(), Error>
         return Ok(());
     }
     let include = drbd_dir.join(DRBD_INCLUDE_FILE);
+    let empty = std::fs::metadata(&include).is_ok_and(|m| m.len() == 0);
     match std::fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .create(empty)
+        .create_new(!empty)
         .open(&include)
     {
         Ok(mut f) => {

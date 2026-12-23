@@ -379,12 +379,17 @@ fi
 # --- Teardown ----------------------------------------------------------------
 log "delete everything: no LV, DRBD resource or resource file left"
 gone pvc rep
-no_volumes() { [ -z "$(k get volumes.r-drbd.io -o name)" ] && [ -z "$(k get pv -o name)" ]; }
+no_volumes() {
+    local v p
+    v=$(k get volumes.r-drbd.io -o name) && p=$(k get pv -o name) && [ -z "$v$p" ]
+}
 retry 300 "every Volume and PV gone" no_volumes
 for n in 1 2; do
     vg=ci-vg
     [ "$n" = 1 ] && vg=ci-devices
-    lvs=$(vm "$n" lvs --noheadings -o lv_name "$vg" | tr -d ' ' | grep -vx thin || true)
+    # Read first: in a pipe with grep, a failed lvs would read as no LV.
+    lvs=$(vm "$n" lvs --noheadings -o lv_name "$vg") || die "node$n: lvs failed"
+    lvs=$(tr -d ' ' <<< "$lvs" | grep -vx thin || true)
     [ -z "$lvs" ] || die "node$n: LVs left: $lvs"
 done
 for n in $VMS; do
@@ -398,7 +403,10 @@ done
 
 log "Pools deleted: the built VG goes, the hand-made one stays"
 k delete pools.r-drbd.io --all --wait --timeout=300s >/dev/null
-devices_vg_gone() { ! vm 1 vgs ci-devices; }
+devices_vg_gone() {
+    local vgs
+    vgs=$(vm 1 vgs --noheadings -o vg_name) && ! grep -qw ci-devices <<< "$vgs"
+}
 retry 300 "node1 VG ci-devices removed" devices_vg_gone
 vm 2 lvs ci-vg/thin >/dev/null || die "node2: the hand-made thin pool is gone"
 

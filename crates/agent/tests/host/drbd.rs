@@ -1135,6 +1135,55 @@ async fn drbd_lost_lv_is_rebuilt_and_synced() {
     }
 }
 
+/// A node that reboots between the growth of its LV and the resize finds
+/// its metadata away from the end of the LV. It must attach all the same.
+#[tokio::test]
+#[ignore = "needs root, DRBD 9 and the test VG"]
+async fn drbd_down_between_lv_growth_and_resize() {
+    assert_enabled();
+    drbd_clean(EVERY).await;
+    let h = start().await;
+    let size = 256 * MIB;
+    let mut g = group(&h, size, &[A, B], &[], None);
+    let [a, b] = &mut g[..] else { unreachable!() };
+    settle(&h, &mut [a, b], "both UpToDate", |t| {
+        disk(t, "rw-a").as_deref() == Some("UpToDate")
+            && disk(t, "rw-b").as_deref() == Some("UpToDate")
+    })
+    .await;
+    for m in [&mut *a, &mut *b] {
+        m.vol
+            .status
+            .get_or_insert_with(Default::default)
+            .initialized_at = Some(now());
+        m.pass(&[pool(&h.node).await], &[]).await;
+    }
+    let written = write_payload("rw-a", A.minor).await;
+
+    // a sees no entry of b, so it grows its LV and waits with the resize.
+    let before = sectors(a.minor);
+    a.vol.spec.size_bytes = 2 * size;
+    a.vol.metadata.generation = Some(2);
+    a.pass(&[pool(&h.node).await], &[]).await;
+    let lvs = lvm().lvs(VG).await.unwrap();
+    let grown = lvs.iter().find(|l| l.name == "rw-a").unwrap().size_bytes;
+    assert!(grown >= 2 * size, "LV grown: {grown}");
+    assert_eq!(sectors(a.minor), before, "device not resized");
+
+    assert_eq!(sh(&["drbdsetup", "down", "rw-a"]).await.exit_code, Some(0));
+    wait(&h.tracker, "a down", |t| t.resource("rw-a").is_none()).await;
+    settle(&h, &mut [a, b], "a attached again", |t| {
+        disk(t, "rw-a").as_deref() == Some("UpToDate")
+    })
+    .await;
+    let (received, _) = traffic("rw-a").await;
+    println!("received after the restart: {received} KiB");
+    assert_eq!(payload_on("rw-a").await, written);
+    for m in [&mut *a, &mut *b] {
+        delete(&h, m).await;
+    }
+}
+
 const D: Spec = Spec {
     res: "rw-d",
     minor: 99993,

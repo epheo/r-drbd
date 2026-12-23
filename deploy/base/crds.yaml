@@ -149,7 +149,7 @@
                         ]
                       },
                       "tier": {
-                        "maxLength": 253,
+                        "maxLength": 63,
                         "minLength": 1,
                         "type": "string",
                         "x-kubernetes-validations": [

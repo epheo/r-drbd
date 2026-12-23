@@ -198,6 +198,7 @@ Pick the link of the whole disk (no `-part` suffix); the target (`../../nvme1n1`
 | `ThinPoolShared` | False | An older Pool names the same `vg` and `thinPool`; its message names it. Capacity stays reported and existing volumes keep running, but no new volume is placed here |
 | `ZeroingDisabled` | False | Zeroing is off and turning it on failed |
 | `InvalidName` | False | `vg` or `thinPool` is not a valid LVM name |
+| `LvmUnsupported` | False | The host's LVM is older than 2.03.03 and could read guest PVs inside volumes |
 | `DeviceNotEmpty` | False | Devices mode: a path holds a signature or partitions |
 | `DeviceBusy` | False | Devices mode: a path is mounted or held |
 | `DeviceMissing` | False | Devices mode: a path does not resolve before the build, or a disk of the VG is gone |

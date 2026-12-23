@@ -60,7 +60,7 @@ r-drbd never moves a replica on its own; you ask for it with `spec.evict` (see [
 Every object reports typed, watchable status.
 
 - Pool: capacity, chunk size, the Volumes using it, an `Available` condition.
-- Volume: phase, primary node, usable size, one entry per replica (disk state, sync progress, peers, quorum, device path, last error) and conditions `Ready`, `Degraded`, `QuorumLost`, `SplitBrain`, `PeerUnreachable`.
+- Volume: phase, primary node, usable size, one entry per replica (disk state, sync progress, peers, quorum, device path, last error) and conditions `Ready`, `Degraded`, `QuorumLost`, `SplitBrain`, `PeerUnreachable`, `AttachmentFailed`.
 - Snapshot: phase, size, one acknowledgement per node and a `Ready` condition.
 - NodeDisks: every whole disk of the node with its state, and the count of `Blank` ones.
 

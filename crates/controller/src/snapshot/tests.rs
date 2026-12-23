@@ -383,7 +383,7 @@ fn the_suspend_bound_wins_over_late_acks() {
     c.phase_for = model::snapshot::SUSPEND_BOUND.saturating_sub(Duration::from_secs(1));
     assert_eq!(c.next(), go(P::Taking, None));
     c.phase_for = model::snapshot::SUSPEND_BOUND;
-    failed_with(&c.next(), "within 30 s");
+    failed_with(&c.next(), "after its 30 s bound");
     assert_eq!(silent_of(&c.next()), Vec::<&str>::new(), "all acked");
     let mut c = Case::new(P::Suspending, &all[..2]);
     c.phase_for = model::snapshot::SUSPEND_BOUND;
