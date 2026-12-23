@@ -36,7 +36,7 @@ Conditions:
 | `QuorumLost` | A replica in use has no quorum; IO there is suspended until quorum returns |
 | `SplitBrain` | Two replicas diverged; the message names them |
 | `PeerUnreachable` | A DRBD connection between two running nodes does not come up; the message names both nodes, the address and the likely cause |
-| `AttachmentFailed` | A node in `spec.attachments` has no diskless replica (no free DRBD port on it, or all 32 node ids of the volume taken); `attachmentErrors` names it |
+| `AttachmentFailed` | A node in `spec.attachments` has no diskless replica (no free DRBD port on it, all 32 node ids of the volume taken, or its agent has not removed the replica evicted from it yet); `attachmentErrors` names it |
 
 Degraded reasons: `ReplicaMissing`, `ReplicaNotUpToDate`, `ReplicaDisconnected`, `NodeUnreachable`.
 A resize of a Ready volume keeps `Ready` True with reason `Resizing`.

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use kube::{Api, ResourceExt};
 use model::condition::{self, types};
 use model::keys::FINALIZER_POOL;
-use model::{Pool, ReclaimPolicy, Role, Volume};
+use model::{Assignment, Pool, ReclaimPolicy, Role, Volume};
 use serde_json::json;
 use tracing::info;
 
@@ -18,19 +18,38 @@ use crate::{Ctx, Memory, apply_status, has_finalizer, set_finalizer};
 /// replica there; names sorted.
 pub(crate) type Usage = HashMap<(String, String), Vec<(String, u64)>>;
 
-/// One walk over the volumes, counting assignments not yet in the store.
+/// (node, pool) of the diskful replicas `to` has and `from` has not.
+pub(crate) fn added<'a>(from: Option<&Assignment>, to: &'a Assignment) -> Vec<(&'a str, &'a str)> {
+    let held = |n: &str, p: &str| {
+        from.is_some_and(|a| {
+            a.replicas
+                .iter()
+                .any(|r| r.role == Role::Diskful && r.node == n && r.pool.as_deref() == Some(p))
+        })
+    };
+    to.replicas
+        .iter()
+        .filter(|r| r.role == Role::Diskful)
+        .filter_map(|r| Some((r.node.as_str(), r.pool.as_deref()?)))
+        .filter(|(n, p)| !held(n, p))
+        .collect()
+}
+
+/// One walk over the volumes, counting assignments not yet in the store
+/// and writes whose outcome is not known.
 pub(crate) fn usage(volumes: &[Arc<Volume>], memory: &Memory) -> Usage {
     let mut out = Usage::new();
     for v in volumes {
-        let Some(a) = memory.assignment(v) else {
-            continue;
-        };
-        for r in a.replicas.iter().filter(|r| r.role == Role::Diskful) {
-            if let Some(pool) = &r.pool {
-                out.entry((r.node.clone(), pool.clone()))
-                    .or_default()
-                    .push((v.name_any(), v.spec.size_bytes));
-            }
+        let known = memory.assignment(v);
+        let pending = memory.pending(v);
+        let held = known.map_or_default(|a| added(None, a));
+        for (node, pool) in held
+            .into_iter()
+            .chain(pending.map_or_default(|a| added(known, a)))
+        {
+            out.entry((node.to_owned(), pool.to_owned()))
+                .or_default()
+                .push((v.name_any(), v.spec.size_bytes));
         }
     }
     for held in out.values_mut() {
@@ -225,7 +244,7 @@ async fn report_discovery_wait(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{AssignedReplica, Assignment, PoolSpec, PoolStatus, VolumeSpec};
+    use model::{AssignedReplica, PoolSpec, PoolStatus, VolumeSpec};
 
     const G: u64 = 1 << 30;
 

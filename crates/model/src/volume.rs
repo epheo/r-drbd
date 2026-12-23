@@ -30,6 +30,7 @@ use crate::condition::Condition;
 #[serde(rename_all = "camelCase")]
 #[x_kube(validation = Rule::new("!has(oldSelf.assignment) || has(self.assignment)").message("assignment cannot be removed"))]
 #[x_kube(validation = Rule::new("self.accessMode != 'ReadWriteMany' || self.replicas >= 2").message("ReadWriteMany needs replicas >= 2"))]
+#[x_kube(validation = Rule::new("!has(self.pool) || self.replicas == 1").message("a pool pin needs replicas 1"))]
 // has() on both sides: a field-level `self == oldSelf` never runs on an
 // add or a removal.
 #[x_kube(validation = Rule::new("has(self.source) == has(oldSelf.source) && (!has(self.source) || self.source == oldSelf.source)").message("source is immutable"))]
@@ -234,6 +235,9 @@ impl Volume {
 
 #[derive(KubeSchema, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
+// The agents restore from a snapshot again, or format, by their absence.
+#[x_kube(validation = Rule::new("!has(oldSelf.initializedAt) || (has(self.initializedAt) && self.initializedAt == oldSelf.initializedAt)").message("initializedAt is set once"))]
+#[x_kube(validation = Rule::new("!has(oldSelf.fileSystem) || (has(self.fileSystem) && self.fileSystem == oldSelf.fileSystem)").message("fileSystem is set once"))]
 pub struct VolumeStatus {
     #[serde(default)]
     pub phase: VolumePhase,
@@ -329,6 +333,8 @@ pub enum AttachmentErrorReason {
     NoPort,
     /// Every DRBD node id of the volume is taken.
     TooManyPeers,
+    /// The agent has not removed the replica evicted from the node yet.
+    Departing,
 }
 
 /// What one agent sees of its replica. `observed_generation` is the spec

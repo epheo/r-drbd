@@ -292,6 +292,9 @@ pub struct Csi {
     client: Client,
     stores: Stores,
     cfg: Config,
+    /// Held from the check of a growth until the store shows it: two at
+    /// once would each fit the room only one can have.
+    expanding: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Csi {
@@ -308,6 +311,7 @@ impl Csi {
             client,
             stores,
             cfg,
+            expanding: tokio::sync::Mutex::default(),
         }
     }
 
@@ -500,8 +504,8 @@ impl Csi {
         &self,
         name: &str,
         req: &CreateVolumeRequest,
-        local: bool,
-    ) -> Result<(Option<VolumeSource>, Option<u64>, Option<String>), Status> {
+        params: &Params,
+    ) -> Result<Restore, Status> {
         let mut size =
             requested_bytes(req.capacity_range.as_ref()).map_err(Status::invalid_argument)?;
         let limit = req
@@ -518,7 +522,12 @@ impl Csi {
             None => None,
             Some(SourceType::Snapshot(s)) => {
                 let id = required(&s.snapshot_id, "snapshot_id")?;
-                let snap = self.resolve_snapshot(id).await?;
+                let snap = match self.resolve_snapshot(id).await {
+                    Err(e) if e.code() == tonic::Code::NotFound => {
+                        return self.restored_already(name, id, e).await;
+                    }
+                    r => r?,
+                };
                 let snap_size = snap.status.as_ref().and_then(|s| s.size_bytes).unwrap_or(0);
                 if limit.is_some_and(|l| snap_size > l) {
                     return Err(Status::out_of_range(format!(
@@ -528,7 +537,17 @@ impl Csi {
                 size = Some(size.unwrap_or(0).max(snap_size));
                 // Restores land where the snapshot lives.
                 let holders = crate::volume::snapshot_holders(&snap);
-                if local && !holders.is_empty() {
+                for (_, pool) in &holders {
+                    if let Some(p) = self.stores.pool(pool)
+                        && p.spec.tier != params.tier
+                    {
+                        return Err(Status::invalid_argument(format!(
+                            "snapshot {id} is on tier {}, and a restore stays on its Pools: tier {} cannot take it",
+                            p.spec.tier, params.tier
+                        )));
+                    }
+                }
+                if params.replicas == 1 && !holders.is_empty() {
                     let topology = req.accessibility_requirements.as_ref();
                     let requisite = topology.map_or_default(|t| t.requisite.as_slice());
                     let allowed: Vec<(String, String)> = holders
@@ -562,6 +581,39 @@ impl Csi {
             }
         };
         Ok((source, size, holder_node))
+    }
+
+    /// The Snapshot may go once the restore from it is Ready. A retry then
+    /// answers with that Volume, or it would belong to no claim; one never
+    /// placed can only wait for good.
+    async fn restored_already(
+        &self,
+        name: &str,
+        snapshot: &str,
+        not_found: Status,
+    ) -> Result<Restore, Status> {
+        let v = self
+            .volumes()
+            .get_opt(name)
+            .await
+            .map_err(|e| kube_status("reading volume", &e))?
+            .filter(|v| {
+                v.metadata.deletion_timestamp.is_none()
+                    && v.spec
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| s.snapshot == snapshot)
+            });
+        match v {
+            Some(v) if v.spec.assignment.is_some() => {
+                Ok((v.spec.source, Some(v.spec.size_bytes), None))
+            }
+            Some(_) => {
+                self.discard_unassigned(name, None).await;
+                Err(not_found)
+            }
+            None => Err(not_found),
+        }
     }
 
     /// The live Snapshot a restore reads: never a Lost one or one taken
@@ -827,13 +879,16 @@ impl Controller for Csi {
                 "ReadWriteMany needs replicas >= 2 (StorageClass parameter replicas)",
             ));
         }
-        let (source, size, holder_node) = self
-            .restore_source(name, &req, params.replicas == 1)
-            .await?;
+        let (source, size, holder_node) = self.restore_source(name, &req, &params).await?;
         let size = size
             .filter(|s| *s > 0)
             .ok_or_else(|| Status::invalid_argument("capacity_range.required_bytes is required"))?;
         let (pvc_node, pool) = self.pvc_pins(params.pvc.as_ref()).await?;
+        if pool.is_some() && params.replicas > 1 {
+            return Err(Status::invalid_argument(format!(
+                "annotation {ANNOTATION_PIN_POOL} needs replicas 1: a Pool is on one node"
+            )));
+        }
         let mut node = pvc_node.or(holder_node);
         // WaitForFirstConsumer: the scheduler's node, unless the PVC pins placement.
         if node.is_none() && pool.is_none() && params.replicas == 1 {
@@ -1170,11 +1225,17 @@ impl Controller for Csi {
             info!(snapshot = name, "replacing the failed snapshot");
             match self
                 .snapshots()
-                .delete(&name, &DeleteParams::default())
+                .delete(&name, &of_uid(snap.metadata.uid.clone()))
                 .await
             {
                 Ok(_) => {}
                 Err(kube::Error::Api(s)) if s.is_not_found() => {}
+                // Another call replaced it: this one must not take that away.
+                Err(kube::Error::Api(s)) if s.is_conflict() => {
+                    return Err(Status::aborted(format!(
+                        "snapshot {name} was replaced; retry"
+                    )));
+                }
                 Err(e) => return Err(kube_status("deleting failed snapshot", &e)),
             }
             self.wait_snapshot_gone(&name).await?;
@@ -1270,6 +1331,7 @@ impl Controller for Csi {
             .ok_or_else(|| Status::invalid_argument("capacity_range is required"))?;
         let api = self.volumes();
         let mut done = false;
+        let turn = self.expanding.lock().await;
         for _ in 0..8 {
             let v = api
                 .get_opt(&name)
@@ -1301,6 +1363,12 @@ impl Controller for Csi {
             {
                 Ok(_) => {
                     info!(volume = name, size = wanted, "volume expanding");
+                    wait::until(&self.stores, self.cfg.ready_timeout, |s| {
+                        s.volume(&name)
+                            .is_none_or(|v| v.spec.size_bytes >= wanted)
+                            .then_some(())
+                    })
+                    .await;
                     done = true;
                     break;
                 }
@@ -1308,6 +1376,7 @@ impl Controller for Csi {
                 Err(e) => return Err(kube_status("expanding volume", &e)),
             }
         }
+        drop(turn);
         if !done {
             return Err(Status::aborted(format!("volume {name} kept changing")));
         }
@@ -1353,6 +1422,9 @@ type Outcome = Result<Arc<Volume>, (Status, Option<(String, i64)>)>;
 
 /// (node, pool) pins of a PVC.
 type Pins = (Option<String>, Option<String>);
+
+/// The source of a restore, the size it implies, the node it is pinned to.
+type Restore = (Option<VolumeSource>, Option<u64>, Option<String>);
 
 /// A Lost Snapshot never turns Ready again by itself and is never
 /// replaced: the user takes a new snapshot under another name.
@@ -1436,6 +1508,16 @@ fn best_holder(
             )
         })
         .map(|(n, _)| n.clone())
+}
+
+fn of_uid(uid: Option<String>) -> DeleteParams {
+    DeleteParams {
+        preconditions: Some(Preconditions {
+            uid,
+            resource_version: None,
+        }),
+        ..DeleteParams::default()
+    }
 }
 
 fn snapshot_failed(name: &str, s: &Snapshot) -> Status {
