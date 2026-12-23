@@ -144,7 +144,7 @@ impl Case {
         let pairs = self
             .split
             .iter()
-            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .map(|(a, b)| model::SplitPair::new(a, b))
             .collect();
         decide(&Input {
             name: "vol",

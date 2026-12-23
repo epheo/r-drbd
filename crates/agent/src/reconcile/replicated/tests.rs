@@ -9,8 +9,8 @@ use drbd_config::Features;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use model::{
     AssignedReplica, Assignment, Pool, PoolSpec, PoolStatus, ReplicaStatus, Resolve, Role,
-    Snapshot, SnapshotAck, SnapshotPhase, SnapshotSpec, SnapshotStatus, Volume, VolumeSource,
-    VolumeSpec, VolumeStatus,
+    Snapshot, SnapshotAck, SnapshotPhase, SnapshotSpec, SnapshotStatus, SplitPair, Volume,
+    VolumeSource, VolumeSpec, VolumeStatus,
 };
 
 use super::{DrbdEnv, NOT_OURS};
@@ -1886,16 +1886,11 @@ async fn split_brain_holds_adjust_until_resolve() {
     x.expect(argv::adjust("pvc-1"), ok(""));
     r.pass(&[volume(GIB)], &[]).await;
 
-    // After the split-brain helper: no dry run, no adjust (the script
-    // would fail on any unexpected command).
-    r.feed(&[
-        "call helper name:pvc-1 peer-node-id:1 conn-name:n2 helper:split-brain",
-        "response helper name:pvc-1 peer-node-id:1 conn-name:n2 helper:split-brain status:0",
-        "change connection name:pvc-1 conn-name:n2 connection:StandAlone",
-    ]);
+    // Latched as a split: no dry run, no adjust (the script would fail on
+    // any unexpected command).
     for _ in 0..2 {
         reads_again(&x, &[lv(LV_KIB)]);
-        r.pass(&[volume(GIB)], &[]).await;
+        r.pass(&[split(None, &[("n1", "n2")])], &[]).await;
     }
 }
 
@@ -2815,26 +2810,18 @@ async fn a_primary_acks_only_once_drained() {
     assert_eq!(acks(&w), vec![round_ack(SnapshotPhase::Suspending, true)]);
 }
 
-fn resolving(survivor: &str, split: bool) -> Volume {
+/// The volume with these pairs latched and this spec.resolve.
+fn split(survivor: Option<&str>, pairs: &[(&str, &str)]) -> Volume {
     let mut v = volume(GIB);
-    v.spec.resolve = Some(Resolve {
-        survivor: survivor.into(),
+    v.spec.resolve = survivor.map(|n| Resolve { survivor: n.into() });
+    v.status = Some(VolumeStatus {
+        split_pairs: pairs.iter().map(|(a, b)| SplitPair::new(a, b)).collect(),
+        ..VolumeStatus::default()
     });
-    if split {
-        v.status = Some(VolumeStatus {
-            conditions: vec![model::condition::new(
-                model::condition::types::SPLIT_BRAIN,
-                model::condition::TRUE,
-                "SplitBrain",
-                "",
-                Some(3),
-                Time(k8s_openapi::jiff::Timestamp::now()),
-            )],
-            ..VolumeStatus::default()
-        });
-    }
     v
 }
+
+const N1_N2: &[(&str, &str)] = &[("n1", "n2")];
 
 fn split_brain(role: &str) -> Vec<String> {
     vec![
@@ -2845,31 +2832,46 @@ fn split_brain(role: &str) -> Vec<String> {
     ]
 }
 
-#[tokio::test]
-async fn resolve_discards_once_per_epoch() {
-    let mut r = Rig::on("n2", &split_brain("Secondary"), up_host());
-    let x = r.x.clone();
-    let v = [resolving("n1", true)];
-    reads(&x, &[lv(LV_KIB)]);
+/// The reads of a first pass on `r`.
+fn first_reads(r: &Rig) {
+    reads(&r.x, &[lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    x.expect(argv::disconnect("pvc-1"), ok(""))
-        .expect(argv::connect_discard("pvc-1"), ok(""));
-    r.pass_pools(&[pool_on("n2")], &v, &[]).await;
-    // Still StandAlone (events lag, or it failed): no second discard, and
-    // no adjust while the controller's SplitBrain holds.
-    reads_again(&x, &[lv(LV_KIB)]);
+}
+
+fn expect_new_connection(r: &Rig, peer: &str, id: u8) {
+    r.x.expect(argv::disconnect_peer("pvc-1", peer), ok(""))
+        .expect(argv::del_peer("pvc-1", id), ok(""))
+        .expect(argv::adjust("pvc-1"), ok(""));
+}
+
+#[tokio::test]
+async fn a_loser_discards_toward_the_survivor_only() {
+    let mut r = Rig::on("n2", &split_brain("Secondary"), up_host());
+    let v = [split(Some("n1"), N1_N2)];
+    first_reads(&r);
+    // Again while it is still StandAlone: the handshake failed.
+    for again in [false, true] {
+        if again {
+            reads_again(&r.x, &[lv(LV_KIB)]);
+        }
+        r.x.expect(argv::disconnect_peer("pvc-1", "n1"), ok(""))
+            .expect(argv::connect_discard("pvc-1", "n1"), ok(""));
+        r.pass_pools(&[pool_on("n2")], &v, &[]).await;
+    }
+    // Under way: left alone.
+    r.feed(&["change connection name:pvc-1 conn-name:n1 connection:Connecting"]);
+    reads_again(&r.x, &[lv(LV_KIB)]);
+    dry(&r.x, "");
     r.pass_pools(&[pool_on("n2")], &v, &[]).await;
 }
 
 #[tokio::test]
 async fn resolve_refuses_a_published_replica() {
     let mut r = Rig::on("n2", &split_brain("Primary"), up_host());
-    reads(&r.x, &[lv(LV_KIB)]);
-    r.expect_check();
-    r.expect_sweep();
+    first_reads(&r);
     let w = r
-        .pass_pools(&[pool_on("n2")], &[resolving("n1", true)], &[])
+        .pass_pools(&[pool_on("n2")], &[split(Some("n1"), N1_N2)], &[])
         .await;
     assert_eq!(
         entry_of(&w).last_error.as_deref(),
@@ -2878,39 +2880,102 @@ async fn resolve_refuses_a_published_replica() {
 }
 
 #[tokio::test]
-async fn resolve_needs_split_brain_and_a_diskful_survivor() {
-    // No SplitBrain condition: no discard, the StandAlone is adjusted.
+async fn resolve_needs_a_split_pair_and_a_diskful_survivor() {
+    // No pair latched: no discard, the StandAlone is adjusted.
     let mut r = Rig::on("n2", &split_brain("Secondary"), up_host());
-    reads(&r.x, &[lv(LV_KIB)]);
-    r.expect_check();
-    r.expect_sweep();
+    first_reads(&r);
     dry(&r.x, "drbdsetup connect pvc-1 0\n");
     r.x.expect(argv::adjust("pvc-1"), ok(""));
-    r.pass_pools(&[pool_on("n2")], &[resolving("n1", false)], &[])
+    r.pass_pools(&[pool_on("n2")], &[split(Some("n1"), &[])], &[])
         .await;
     assert!(!seen(&r.x, "--discard-my-data"));
-    // A survivor that holds no disk: no discard; the latched SplitBrain
-    // still holds the adjust, even with the helper call lost.
+    // A survivor that holds no disk: nothing moves.
     let mut r = Rig::on("n2", &split_brain("Secondary"), up_host());
-    reads(&r.x, &[lv(LV_KIB)]);
-    r.expect_check();
-    r.expect_sweep();
-    r.pass_pools(&[pool_on("n2")], &[resolving("n3", true)], &[])
+    first_reads(&r);
+    r.pass_pools(&[pool_on("n2")], &[split(Some("n3"), N1_N2)], &[])
         .await;
     assert!(!seen(&r.x, "--discard-my-data") && !seen(&r.x, "--dry-run"));
 }
 
+/// It may carry the flag of an earlier choice: not after the first connect.
 #[tokio::test]
-async fn resolve_survivor_reconnects() {
+async fn the_survivor_connects_without_a_discard_flag() {
+    let lines = |role: &str| {
+        let mut l = split_brain(role);
+        l[1] =
+            "exists connection name:pvc-1 peer-node-id:1 conn-name:n2 connection:StandAlone".into();
+        l
+    };
+    let v = [split(Some("n1"), N1_N2)];
+    let mut r = Rig::new(&lines("Secondary"), up_host());
+    first_reads(&r);
+    expect_new_connection(&r, "n2", 1);
+    r.pass(&v, &[]).await;
+    reads_again(&r.x, &[lv(LV_KIB)]);
+    r.x.expect(argv::connect_peer("pvc-1", "n2"), ok(""));
+    r.pass(&v, &[]).await;
+
+    // In use: DRBD never discards a Primary's data.
+    let mut r = Rig::new(&lines("Primary"), up_host());
+    first_reads(&r);
+    r.x.expect(argv::connect_peer("pvc-1", "n2"), ok(""));
+    r.pass(&v, &[]).await;
+}
+
+/// n2 still waits for a dead n1 with the flag set when n1 is no longer the
+/// survivor: n1's return must not cost n2 its data.
+#[tokio::test]
+async fn a_changed_choice_drops_the_discard_flag() {
+    for survivor in [None, Some("n2")] {
+        let mut r = Rig::on("n2", &split_brain("Secondary"), up_host());
+        first_reads(&r);
+        r.x.expect(argv::disconnect_peer("pvc-1", "n1"), ok(""))
+            .expect(argv::connect_discard("pvc-1", "n1"), ok(""));
+        r.pass_pools(&[pool_on("n2")], &[split(Some("n1"), N1_N2)], &[])
+            .await;
+        r.feed(&["change connection name:pvc-1 conn-name:n1 connection:Connecting"]);
+
+        let v = [split(survivor, N1_N2)];
+        reads_again(&r.x, &[lv(LV_KIB)]);
+        expect_new_connection(&r, "n1", 0);
+        r.pass_pools(&[pool_on("n2")], &v, &[]).await;
+        reads_again(&r.x, &[lv(LV_KIB)]);
+        dry(&r.x, "");
+        r.pass_pools(&[pool_on("n2")], &v, &[]).await;
+    }
+}
+
+/// Both lost to n1. Discarding toward each other, they would refuse to
+/// connect for good.
+#[tokio::test]
+async fn two_losers_connect_once_both_follow_the_survivor() {
     let mut lines = split_brain("Secondary");
     lines[1] =
-        "exists connection name:pvc-1 peer-node-id:1 conn-name:n2 connection:StandAlone".into();
-    let mut r = Rig::new(&lines, up_host());
-    reads(&r.x, &[lv(LV_KIB)]);
-    r.expect_check();
-    r.expect_sweep();
-    r.x.expect(argv::connect_peer("pvc-1", "n2"), ok(""));
-    r.pass(&[resolving("n1", true)], &[]).await;
+        "exists connection name:pvc-1 peer-node-id:0 conn-name:n1 connection:Connected".into();
+    lines[2] =
+        "exists connection name:pvc-1 peer-node-id:2 conn-name:n3 connection:StandAlone".into();
+    let mut v = split(Some("n1"), &[("n2", "n3")]);
+    v.spec.replicas = 3;
+    let n3 = &mut v.spec.assignment.as_mut().unwrap().replicas[2];
+    n3.role = Role::Diskful;
+    n3.pool = Some("pool-n3".into());
+    let entry = |disk: &str| {
+        let mut e = peer_entry("n3", false);
+        e.disk_state = Some(disk.into());
+        e.peers.insert("n1".into(), "Connected".into());
+        e
+    };
+    let mut r = Rig::on("n2", &lines, up_host());
+    v.status.as_mut().unwrap().replicas = vec![entry("Inconsistent")];
+    first_reads(&r);
+    r.pass_pools(&[pool_on("n2")], std::slice::from_ref(&v), &[])
+        .await;
+    assert!(!seen(&r.x, "connect"));
+
+    v.status.as_mut().unwrap().replicas = vec![entry("UpToDate")];
+    reads_again(&r.x, &[lv(LV_KIB)]);
+    expect_new_connection(&r, "n3", 2);
+    r.pass_pools(&[pool_on("n2")], &[v], &[]).await;
 }
 
 #[tokio::test]

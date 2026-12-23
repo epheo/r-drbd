@@ -134,50 +134,6 @@ pub fn parse_line(line: &str) -> Result<Option<Line>, ParseError> {
     }))
 }
 
-/// A `call helper` or `response helper` line: no object type after the
-/// action, so it parses apart from [`Line`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelperLine {
-    pub call: bool,
-    pub name: String,
-    pub conn_name: Option<String>,
-    pub helper: String,
-}
-
-/// `call helper name:r0 peer-node-id:1 conn-name:b helper:split-brain`
-/// and its `response helper ... status:N` line; None for anything else.
-pub fn parse_helper(line: &str) -> Option<HelperLine> {
-    let mut tokens = line
-        .trim_end_matches(['\n', '\r'])
-        .split(' ')
-        .filter(|t| !t.is_empty());
-    let call = match tokens.next()? {
-        "call" => true,
-        "response" => false,
-        _ => return None,
-    };
-    if tokens.next()? != "helper" {
-        return None;
-    }
-    let mut name = None;
-    let mut conn_name = None;
-    let mut helper = None;
-    for (k, v) in tokens.filter_map(|t| t.split_once(':')) {
-        match k {
-            "name" => name = Some(v.to_owned()),
-            "conn-name" => conn_name = Some(v.to_owned()),
-            "helper" => helper = Some(v.to_owned()),
-            _ => {}
-        }
-    }
-    Some(HelperLine {
-        call,
-        name: name?,
-        conn_name,
-        helper: helper?,
-    })
-}
-
 pub const CONNECTION_STATES: &[&str] = &[
     "StandAlone",
     "Disconnecting",
@@ -264,10 +220,6 @@ pub struct Connection {
     /// One of [`CONNECTION_STATES`] or Unknown.
     pub state: String,
     pub peer_role: Option<String>,
-    /// DRBD called the split-brain helper for this connection; cleared once
-    /// it is Connected again. Its StandAlone is then a decision for
-    /// spec.resolve, not something an adjust should reconnect.
-    pub split_brain: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -325,8 +277,6 @@ pub struct Tracker {
     available: bool,
     resources: BTreeMap<String, Resource>,
     dirty: BTreeSet<String>,
-    /// (resource, connection) marked split brain before the last restart.
-    split_brain_before: BTreeSet<(String, String)>,
     /// Streams in a row ended by a change before the dump end.
     before_dump_restarts: u32,
     queued: Vec<Line>,
@@ -350,21 +300,8 @@ impl Tracker {
         std::mem::take(&mut self.dirty)
     }
 
-    /// The dump shows no split-brain helper call, so a connection marked
-    /// before the restart keeps its mark when the new dump still shows it
-    /// StandAlone; anything else in the dump drops the mark.
     pub fn reset(&mut self) {
         let names: Vec<String> = self.resources.keys().cloned().collect();
-        self.split_brain_before = self
-            .resources
-            .iter()
-            .flat_map(|(r, res)| {
-                res.connections
-                    .iter()
-                    .filter(|(_, c)| c.split_brain)
-                    .map(move |(c, _)| (r.clone(), c.clone()))
-            })
-            .collect();
         self.available = false;
         self.resources.clear();
         self.queued.clear();
@@ -377,31 +314,9 @@ impl Tracker {
 
     /// Parse and apply one raw line.
     pub fn feed(&mut self, raw: &str) -> Result<Applied, TrackError> {
-        if let Some(h) = parse_helper(raw) {
-            return Ok(self.helper(&h));
-        }
         match parse_line(raw)? {
             Some(line) => self.apply(&line),
             None => Ok(Applied::default()),
-        }
-    }
-
-    /// Live events only; a helper for an object not tracked is
-    /// dropped (the dump will show its state).
-    fn helper(&mut self, h: &HelperLine) -> Applied {
-        let hit = h.helper == "split-brain"
-            && h.conn_name
-                .as_ref()
-                .and_then(|c| self.resources.get_mut(&h.name)?.connections.get_mut(c))
-                .map(|c| c.split_brain = true)
-                .is_some();
-        if !hit {
-            return Applied::default();
-        }
-        self.dirty.insert(h.name.clone());
-        Applied {
-            resources: vec![h.name.clone()],
-            became_available: false,
         }
     }
 
@@ -414,16 +329,6 @@ impl Tracker {
                 return Ok(Applied::default());
             }
             self.available = true;
-            for (r, c) in std::mem::take(&mut self.split_brain_before) {
-                if let Some(conn) = self
-                    .resources
-                    .get_mut(&r)
-                    .and_then(|x| x.connections.get_mut(&c))
-                    .filter(|x| x.state == "StandAlone")
-                {
-                    conn.split_brain = true;
-                }
-            }
             let queued = std::mem::take(&mut self.queued);
             if queued.is_empty() {
                 self.before_dump_restarts = 0;
@@ -570,16 +475,12 @@ fn apply_connection(
                     peer_node_id: Some(id),
                     state: "Unknown".to_owned(),
                     peer_role: None,
-                    split_brain: false,
                 })
         }
         None => return Err(unknown("connection", conn_name)),
     };
     if let Some(s) = line.get("connection") {
         c.state = label(s, CONNECTION_STATES, "Unknown");
-        if c.state == "Connected" {
-            c.split_brain = false;
-        }
     }
     if let Some(role) = line.get("role") {
         c.peer_role = Some(role.to_owned());
@@ -819,31 +720,6 @@ mod tests {
     }
 
     #[test]
-    fn split_brain_mark_survives_a_restart_while_standalone() {
-        let mut t = Tracker::default();
-        for l in DUMP {
-            t.feed(l).unwrap();
-        }
-        t.feed("exists -").unwrap();
-        t.feed("call helper name:r0 peer-node-id:1 conn-name:ghost helper:split-brain")
-            .unwrap();
-        t.feed("change connection name:r0 conn-name:ghost connection:StandAlone")
-            .unwrap();
-        t.reset();
-        t.feed(DUMP[0]).unwrap();
-        t.feed("exists connection name:r0 peer-node-id:1 conn-name:ghost connection:StandAlone")
-            .unwrap();
-        t.feed("exists -").unwrap();
-        assert!(t.resource("r0").unwrap().connections["ghost"].split_brain);
-        // Connecting in the next dump: the mark is gone.
-        t.reset();
-        t.feed(DUMP[0]).unwrap();
-        t.feed(DUMP[1]).unwrap();
-        t.feed("exists -").unwrap();
-        assert!(!t.resource("r0").unwrap().connections["ghost"].split_brain);
-    }
-
-    #[test]
     fn stream_changes_and_restart() {
         let mut t = Tracker::default();
         for l in DUMP {
@@ -924,59 +800,6 @@ mod tests {
         );
         t.feed("exists -").unwrap();
         assert!(t.is_available());
-    }
-
-    #[test]
-    fn split_brain_helper_marks_the_connection() {
-        assert_eq!(
-            parse_helper("call helper name:r0 peer-node-id:1 conn-name:b helper:split-brain"),
-            Some(HelperLine {
-                call: true,
-                name: s("r0"),
-                conn_name: Some(s("b")),
-                helper: s("split-brain"),
-            })
-        );
-        assert!(
-            !parse_helper("response helper name:r0 conn-name:b helper:split-brain status:0")
-                .unwrap()
-                .call
-        );
-        assert_eq!(parse_helper("exists resource name:r0"), None);
-        assert_eq!(parse_helper("call helper conn-name:b"), None);
-
-        let mut t = Tracker::default();
-        for l in DUMP {
-            t.feed(l).unwrap();
-        }
-        t.feed("exists -").unwrap();
-        t.take_dirty();
-        t.feed("call helper name:r0 peer-node-id:1 conn-name:ghost helper:split-brain")
-            .unwrap();
-        t.feed(
-            "response helper name:r0 peer-node-id:1 conn-name:ghost helper:split-brain status:0",
-        )
-        .unwrap();
-        t.feed("change connection name:r0 conn-name:ghost connection:Disconnecting")
-            .unwrap();
-        t.feed("change connection name:r0 conn-name:ghost connection:StandAlone")
-            .unwrap();
-        assert!(t.resource("r0").unwrap().connections["ghost"].split_brain);
-        assert_eq!(
-            t.take_dirty().into_iter().collect::<Vec<_>>(),
-            vec![s("r0")]
-        );
-        // Unknown objects and other helpers change nothing.
-        assert_eq!(
-            t.feed("call helper name:zz conn-name:x helper:split-brain")
-                .unwrap(),
-            Applied::default()
-        );
-        t.feed("call helper name:r0 volume:0 helper:before-resync-target")
-            .unwrap();
-        t.feed("change connection name:r0 conn-name:ghost connection:Connected")
-            .unwrap();
-        assert!(!t.resource("r0").unwrap().connections["ghost"].split_brain);
     }
 
     #[test]

@@ -311,6 +311,71 @@ stop_writer
 gone pod rep-io
 verify_on node2
 
+# --- Split brain -------------------------------------------------------------
+agent_on() { k -n "$SYS" get pod -l app=r-drbd-agent --field-selector "spec.nodeName=node$1" -o name; }
+drbd() { # drbd N ARGS...: drbdsetup on node N
+    local pod
+    pod=$(agent_on "$1")
+    shift
+    k -n "$SYS" exec "$pod" -c agent -- drbdsetup "$@"
+}
+agent_said() { k -n "$SYS" logs "$(agent_on "$1")" -c agent | grep -F "$2" | grep -qF "$REP"; }
+rep_get() { k get volumes.r-drbd.io "$REP" -o jsonpath="$1"; }
+rep_patch() { k patch volumes.r-drbd.io "$REP" --type merge -p "$1" >/dev/null; }
+rep_is() { [ "$(rep_get "$1")" = "$2" ]; }
+link_is() { # link_is STATE: node1 and node2 both report the other so
+    rep_is '{.status.replicas[?(@.node=="node1")].peers.node2}' "$1" &&
+        rep_is '{.status.replicas[?(@.node=="node2")].peers.node1}' "$1"
+}
+# Only DRBD, only between node1 and node2: node3 still gives both quorum.
+cut_link() {
+    vm 1 nft add table inet r_drbd_ci
+    vm 1 nft add chain inet r_drbd_ci in '{ type filter hook input priority -300; }'
+    vm 1 nft add rule inet r_drbd_ci in ip saddr "$(vm_ip 2)" tcp dport 11000-11999 drop
+    vm 1 nft add rule inet r_drbd_ci in ip saddr "$(vm_ip 2)" tcp sport 11000-11999 drop
+}
+mend_link() { vm 1 nft delete table inet r_drbd_ci; }
+# Read below DRBD: a Secondary does not open.
+mark_of() { # mark_of N VG
+    vm "$1" dd "if=/dev/$2/$REP" bs=1M skip=1900 count=1 iflag=direct status=none | sha256sum
+}
+
+if [ "$NODES" = 3 ]; then
+    log "split brain: a withdrawn choice discards nothing, the final one does"
+    retry 120 "$REP detached" rep_is '{.spec.attachments[*]}' ''
+    dev=/dev/drbd$(rep_get '{.spec.assignment.minor}')
+    cut_link
+    retry 120 "node1 and node2 cut" link_is Connecting
+    for n in 1 2; do
+        drbd "$n" primary --force "$REP"
+        vm "$n" dd if=/dev/urandom "of=$dev" bs=1M seek=1900 count=1 oflag=direct status=none
+        drbd "$n" secondary "$REP"
+    done
+    mark1=$(mark_of 1 ci-devices)
+    mark2=$(mark_of 2 ci-vg)
+    [ "$mark1" != "$mark2" ] || die "both sides hold the same mark"
+    mend_link
+    retry 180 "split latched" rep_is '{.status.splitPairs[*].b}' node2
+    retry 60 "both sides StandAlone" link_is StandAlone
+
+    # node2 is told to discard, cannot reach node1, then is told not to.
+    cut_link
+    rep_patch '{"spec":{"resolve":{"survivor":"node1"}}}'
+    retry 120 "node2 set to discard" agent_said 2 "discarding local data"
+    retry 60 "both sides Connecting" link_is Connecting
+    rep_patch '{"spec":{"resolve":null}}'
+    retry 120 "node2 dropped the flag" agent_said 2 "new connection without a discard flag"
+    mend_link
+    retry 180 "split again" link_is StandAlone
+    [ "$(mark_of 2 ci-vg)" = "$mark2" ] || die "node2 discarded its data for a withdrawn choice"
+
+    rep_patch '{"spec":{"resolve":{"survivor":"node2"}}}'
+    retry 300 "resolve cleared" rep_is '{.spec.resolve}' ''
+    retry 300 "$REP Ready after the split" phase_is "$REP" Ready
+    [ "$(mark_of 1 ci-devices)" = "$mark2" ] || die "node1 does not hold the survivor's data"
+    [ "$(mark_of 2 ci-vg)" = "$mark2" ] || die "the survivor lost its data"
+fi
+
 # --- Teardown ----------------------------------------------------------------
 log "delete everything: no LV, DRBD resource or resource file left"
 gone pvc rep
@@ -323,8 +388,7 @@ for n in 1 2; do
     [ -z "$lvs" ] || die "node$n: LVs left: $lvs"
 done
 for n in $VMS; do
-    agent=$(k -n "$SYS" get pod -l app=r-drbd-agent --field-selector "spec.nodeName=node$n" -o name)
-    res=$(k -n "$SYS" exec "$agent" -c agent -- drbdsetup status)
+    res=$(drbd "$n" status)
     # With none, drbdsetup prints a comment line.
     res=$(grep -v '^#' <<< "$res" || true)
     [ -z "$res" ] || die "node$n: DRBD resources left: $res"

@@ -300,7 +300,7 @@ pub(crate) struct Memory {
     /// lands.
     pub(crate) pending: HashMap<String, (Option<String>, Assignment)>,
     /// Split-brain pairs latched per Volume uid (volume::drbd_conditions).
-    pub(crate) split: HashMap<String, BTreeSet<volume::Pair>>,
+    pub(crate) split: HashMap<String, BTreeSet<model::SplitPair>>,
     /// initializedAt as last written, per Volume uid, so an apply built
     /// from a store copy that lags behind that write cannot drop it.
     pub(crate) initialized: HashMap<String, k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
@@ -360,19 +360,14 @@ impl Memory {
         used
     }
 
-    /// Latched split pairs; after a restart, the ones the SplitBrain
-    /// condition still names.
-    pub(crate) fn latched(&self, v: &model::Volume) -> BTreeSet<volume::Pair> {
+    /// Latched split pairs; after a restart, the ones the status names.
+    pub(crate) fn latched(&self, v: &model::Volume) -> BTreeSet<model::SplitPair> {
         if let Some(p) = v.metadata.uid.as_deref().and_then(|u| self.split.get(u)) {
             return p.clone();
         }
         v.status
             .as_ref()
-            .and_then(|s| {
-                model::condition::get(&s.conditions, model::condition::types::SPLIT_BRAIN)
-            })
-            .filter(|c| c.status == model::condition::TRUE)
-            .map_or_default(|c| volume::pairs_from_message(&c.message))
+            .map_or_default(|s| s.split_pairs.iter().cloned().collect())
     }
 
     pub(crate) fn set_probe_wait(&mut self, v: &model::Volume, waiting: bool) {
@@ -408,7 +403,7 @@ impl Memory {
         seen.clone()
     }
 
-    pub(crate) fn latch(&mut self, v: &model::Volume, pairs: BTreeSet<volume::Pair>) {
+    pub(crate) fn latch(&mut self, v: &model::Volume, pairs: BTreeSet<model::SplitPair>) {
         if let Some(uid) = v.metadata.uid.clone() {
             self.split.insert(uid, pairs);
         }

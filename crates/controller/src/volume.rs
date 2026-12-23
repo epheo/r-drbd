@@ -11,7 +11,7 @@ use model::condition::{self, Condition, FALSE, TRUE, types};
 use model::keys::{CONTROLLER_FIELD_MANAGER, FINALIZER_VOLUME};
 use model::{
     AssignedReplica, Assignment, AttachmentError, AttachmentErrorReason, Pool, Role, Snapshot,
-    SnapshotPhase, Volume, VolumePhase, VolumeStatus,
+    SnapshotPhase, SplitPair, Volume, VolumePhase, VolumeStatus,
 };
 use serde_json::json;
 use tracing::{debug, info, warn};
@@ -104,7 +104,7 @@ pub struct Summary {
     pub split_brain: Cond,
     pub peer_unreachable: Cond,
     /// Pairs to keep latched for the next pass.
-    pub split_pairs: BTreeSet<Pair>,
+    pub split_pairs: BTreeSet<SplitPair>,
     /// The phase is Ready: every diskful replica present and UpToDate,
     /// connected to the other diskful ones, all from fresh agents. No
     /// consumer can have written before (CreateVolume returns on Ready), so
@@ -241,33 +241,6 @@ fn gaps<'a>(
     g
 }
 
-/// A diskful node pair, names in order.
-pub type Pair = (String, String);
-
-fn pair(a: &str, b: &str) -> Pair {
-    if a <= b {
-        (a.to_owned(), b.to_owned())
-    } else {
-        (b.to_owned(), a.to_owned())
-    }
-}
-
-const SPLIT_PREFIX: &str = "split brain between ";
-
-/// The pairs a SplitBrain message names; seeds the latch after a restart.
-pub fn pairs_from_message(message: &str) -> BTreeSet<Pair> {
-    let Some(rest) = message.strip_prefix(SPLIT_PREFIX) else {
-        return BTreeSet::new();
-    };
-    rest.split(';')
-        .next()
-        .unwrap_or_default()
-        .split(", ")
-        .filter_map(|p| p.split_once(" and "))
-        .map(|(a, b)| pair(a.trim(), b.trim()))
-        .collect()
-}
-
 /// QuorumLost and SplitBrain from the reachable diskful replicas, plus the
 /// split pairs to latch. Split brain needs both sides StandAlone toward
 /// each other (one side alone is a plain disconnect); once seen it holds
@@ -278,8 +251,8 @@ fn drbd_conditions(
     diskful: &[&str],
     entries: &HashMap<&str, &model::ReplicaStatus>,
     nodes: &Nodes<'_>,
-    latched: &BTreeSet<Pair>,
-) -> (Cond, Cond, BTreeSet<Pair>) {
+    latched: &BTreeSet<SplitPair>,
+) -> (Cond, Cond, BTreeSet<SplitPair>) {
     let known = |n: &str| entries.get(n).copied().filter(|_| (nodes.reachable)(n));
     let no_quorum: Vec<&str> = diskful
         .iter()
@@ -298,7 +271,7 @@ fn drbd_conditions(
     let mut pairs = BTreeSet::new();
     for (i, a) in diskful.iter().enumerate() {
         for b in &diskful[i + 1..] {
-            let p = pair(a, b);
+            let p = SplitPair::new(a, b);
             let split = match (known(a), known(b)) {
                 (Some(ea), Some(eb)) => {
                     let both =
@@ -315,12 +288,15 @@ fn drbd_conditions(
     let split = if pairs.is_empty() {
         Cond::new(FALSE, reason::NO_SPLIT_BRAIN, "")
     } else {
-        let names: Vec<String> = pairs.iter().map(|(a, b)| format!("{a} and {b}")).collect();
+        let names: Vec<String> = pairs
+            .iter()
+            .map(|p| format!("{} and {}", p.a, p.b))
+            .collect();
         Cond::new(
             TRUE,
             reason::SPLIT_BRAIN,
             format!(
-                "{SPLIT_PREFIX}{}; set spec.resolve.survivor",
+                "split brain between {}; set spec.resolve.survivor",
                 names.join(", ")
             ),
         )
@@ -338,7 +314,7 @@ fn peer_unreachable(
     assignment: &Assignment,
     entries: &HashMap<&str, &model::ReplicaStatus>,
     nodes: &Nodes<'_>,
-    split_pairs: &BTreeSet<Pair>,
+    split_pairs: &BTreeSet<SplitPair>,
 ) -> Cond {
     let assigned = |n: &str| assignment.replicas.iter().any(|r| r.node == n);
     let up = |n: &str| {
@@ -358,7 +334,7 @@ fn peer_unreachable(
             let (a, b) = (e.node.as_str(), p.node.as_str());
             if !up(b)
                 || !(nodes.alive_across)(a, p)
-                || split_pairs.contains(&pair(a, b))
+                || split_pairs.contains(&SplitPair::new(a, b))
                 || stand_alone(a, b)
                 || stand_alone(b, a)
             {
@@ -603,7 +579,7 @@ pub fn aggregate_nodes(
     assignment: &Assignment,
     status: Option<&VolumeStatus>,
     nodes: &Nodes<'_>,
-    latched: &BTreeSet<Pair>,
+    latched: &BTreeSet<SplitPair>,
     generation: Option<i64>,
 ) -> Summary {
     let entries: HashMap<&str, &model::ReplicaStatus> =
@@ -766,6 +742,7 @@ struct Owned {
     nodes: Option<String>,
     initialized_at: Option<Time>,
     attachment_errors: Vec<AttachmentError>,
+    split_pairs: Vec<SplitPair>,
     observed_generation: Option<i64>,
 }
 
@@ -787,6 +764,7 @@ impl Owned {
             nodes: s.nodes.clone(),
             initialized_at: s.initialized_at.clone(),
             attachment_errors: s.attachment_errors.clone(),
+            split_pairs: s.split_pairs.clone(),
             observed_generation: s.observed_generation,
         })
     }
@@ -816,6 +794,7 @@ impl Owned {
             nodes: summary.and_then(|s| s.nodes.clone()),
             initialized_at,
             attachment_errors: Vec::new(),
+            split_pairs: summary.map_or_default(|s| s.split_pairs.iter().cloned().collect()),
             observed_generation: generation,
         }
     }
@@ -843,6 +822,9 @@ impl Owned {
             }
             if !self.attachment_errors.is_empty() {
                 m.insert("attachmentErrors".into(), json!(self.attachment_errors));
+            }
+            if !self.split_pairs.is_empty() {
+                m.insert("splitPairs".into(), json!(self.split_pairs));
             }
         }
         s
@@ -1122,7 +1104,7 @@ impl Health {
         &self,
         v: &Volume,
         a: &Assignment,
-        latched: &BTreeSet<Pair>,
+        latched: &BTreeSet<SplitPair>,
         seen: &ProbesSeen,
     ) -> Summary {
         aggregate_nodes(
@@ -2484,7 +2466,7 @@ mod tests {
         }
     }
 
-    fn peer_cond(r: Vec<ReplicaStatus>, nodes: &Nodes<'_>, latched: &BTreeSet<Pair>) -> Cond {
+    fn peer_cond(r: Vec<ReplicaStatus>, nodes: &Nodes<'_>, latched: &BTreeSet<SplitPair>) -> Cond {
         aggregate_nodes(
             G,
             &two_with_tb(),
@@ -2571,7 +2553,7 @@ mod tests {
         q[1].present = false;
         assert_eq!(peer_cond(q, &all, &none).status, FALSE);
         // A split pair, latched or StandAlone on either side.
-        let split = BTreeSet::from([pair("n1", "n2")]);
+        let split = BTreeSet::from([SplitPair::new("n1", "n2")]);
         assert_eq!(peer_cond(r.clone(), &all, &split).status, FALSE);
         for side in [0, 1] {
             let mut q = r.clone();
@@ -3604,8 +3586,7 @@ mod tests {
             None,
         );
         let latched = s.split_pairs.clone();
-        assert_eq!(latched, BTreeSet::from([pair("n2", "n1")]));
-        assert_eq!(pairs_from_message(&s.split_brain.message), latched);
+        assert_eq!(latched, BTreeSet::from([SplitPair::new("n2", "n1")]));
         // The agent re-adjusts: DRBD cycles through Connecting.
         for (a, b) in [
             ("Connecting", "StandAlone"),
@@ -3644,11 +3625,6 @@ mod tests {
         );
         assert_eq!(s.split_brain.status, FALSE);
         assert!(s.split_pairs.is_empty());
-        assert!(pairs_from_message("").is_empty());
-        assert_eq!(
-            pairs_from_message("split brain between a and b, c and d; set spec.resolve.survivor"),
-            BTreeSet::from([pair("a", "b"), pair("c", "d")])
-        );
     }
 
     #[test]

@@ -273,8 +273,43 @@ pub struct VolumeStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[x_kube(merge_strategy = ListMerge::Map(vec!["node".into()]))]
     pub attachment_errors: Vec<AttachmentError>,
+    /// Diskful pairs in split brain, from both sides reporting StandAlone
+    /// until both are Connected or one leaves the assignment. The agents
+    /// connect no such pair without spec.resolve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_pairs: Vec<SplitPair>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
+}
+
+/// Two diskful nodes whose data diverged, names in order.
+#[derive(
+    KubeSchema, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+pub struct SplitPair {
+    #[schemars(length(min = 1, max = 253))]
+    pub a: String,
+    #[schemars(length(min = 1, max = 253))]
+    pub b: String,
+}
+
+impl SplitPair {
+    pub fn new(x: &str, y: &str) -> Self {
+        let (a, b) = if x <= y { (x, y) } else { (y, x) };
+        Self {
+            a: a.to_owned(),
+            b: b.to_owned(),
+        }
+    }
+
+    /// The other side, if `node` is one.
+    pub fn peer_of(&self, node: &str) -> Option<&str> {
+        if self.a == node {
+            Some(&self.b)
+        } else {
+            (self.b == node).then_some(self.a.as_str())
+        }
+    }
 }
 
 /// An attached node without a diskless replica, and why.

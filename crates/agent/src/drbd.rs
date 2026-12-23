@@ -249,15 +249,21 @@ pub mod argv {
         a(&["drbdadm", "resize", &vol(res)])
     }
 
-    pub fn disconnect(res: &str) -> Vec<String> {
-        a(&["drbdadm", "disconnect", res])
+    pub fn disconnect_peer(res: &str, peer: &str) -> Vec<String> {
+        a(&["drbdadm", "disconnect", &format!("{res}:{peer}")])
     }
 
-    pub fn connect_discard(res: &str) -> Vec<String> {
-        a(&["drbdadm", "connect", "--discard-my-data", res])
+    /// The flag outlasts a reconnect: only a handshake that uses it, or
+    /// del-peer, ends it.
+    pub fn connect_discard(res: &str, peer: &str) -> Vec<String> {
+        a(&[
+            "drbdadm",
+            "connect",
+            "--discard-my-data",
+            &format!("{res}:{peer}"),
+        ])
     }
 
-    /// One connection only: the survivor may be connected to others.
     pub fn connect_peer(res: &str, peer: &str) -> Vec<String> {
         a(&["drbdadm", "connect", &format!("{res}:{peer}")])
     }

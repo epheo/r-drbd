@@ -996,6 +996,30 @@
                         ],
                         "x-kubernetes-list-type": "map"
                       },
+                      "splitPairs": {
+                        "description": "Diskful pairs in split brain, from both sides reporting StandAlone\nuntil both are Connected or one leaves the assignment. The agents\nconnect no such pair without spec.resolve.",
+                        "items": {
+                          "description": "Two diskful nodes whose data diverged, names in order.",
+                          "properties": {
+                            "a": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "b": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "a",
+                            "b"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
                       "usableBytes": {
                         "description": "Net size every replica currently provides (after a resize, the old size until all grew).",
                         "format": "uint64",
