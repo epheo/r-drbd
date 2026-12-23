@@ -215,14 +215,13 @@ async fn current(client: &Client, node: &str) -> Result<NodeDisks, String> {
     }
 }
 
-/// A merge patch replaces the whole list: rows of unplugged disks go.
+/// A merge patch replaces the whole list: rows of unplugged disks go. It
+/// keeps what it does not name, so an ended message goes as null.
 async fn patch(client: &Client, node: &str, now: &NodeDisksStatus) -> Result<(), String> {
+    let mut status = serde_json::json!({ "status": now });
+    status["status"]["message"] = serde_json::json!(now.message);
     Api::<NodeDisks>::all(client.clone())
-        .patch_status(
-            node,
-            &PatchParams::default(),
-            &Patch::Merge(serde_json::json!({ "status": now })),
-        )
+        .patch_status(node, &PatchParams::default(), &Patch::Merge(status))
         .await
         .map(drop)
         .map_err(|e| format!("patch status: {e}"))

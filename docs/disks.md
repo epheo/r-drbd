@@ -22,7 +22,7 @@ Writes, only for a Pool with `devices`, only on paths it lists, only after the c
 | Create the thin pool | The VG carries the Pool's tag and has no thin pool | `lvcreate --type thin-pool` with the chunk, the metadata size and zeroing on |
 | Add a disk | An appended path is `Blank` | `vgextend` |
 | Grow | Free extents in the VG | `lvextend` of the metadata, then of the data |
-| Remove | `reclaimPolicy: Delete`, Pool deleted, no Volume left, nothing else in the VG | deactivate, `lvremove`, `vgremove`, `pvremove` on the paths the status showed as `Member` |
+| Remove | `reclaimPolicy: Delete`, Pool deleted, no Volume left, nothing else in the VG | deactivate, `lvremove`, `vgremove`, `pvremove` on the paths the status showed with `wasMember` |
 
 Never:
 
@@ -126,9 +126,11 @@ Each row says what the agent does and what you see.
 | `Delete` | Thin pool deactivated and removed, VG removed, labels removed from the `Member` disks; `Released` True (`Removed`); then the finalizer goes; the disks are blank | |
 | `Delete` with another LV in the VG | `Released` False (`RemoveBlocked`) naming the LV; nothing removed | Remove the LV, or switch to `Retain` |
 | `Delete` with a missing disk | `Released` False (`RemoveBlocked`); nothing removed | Switch to `Retain`; clean up by hand (`vgreduce --removemissing`, `vgremove`, `pvremove`) |
+| `Delete` with every disk missing or unreadable | `Released` False (`RemoveBlocked`) naming the disks with `wasMember`; nothing removed | Bring a disk back, or switch to `Retain` |
+| `Delete` with a wrong path in `devices` | It never held the VG, so it blocks nothing | |
 | `Delete` on a VG without the tag | `Released` False (`RemoveBlocked`); nothing removed | |
 | `pvremove` fails | `Released` False (`RemoveFailed`), retried; the rows keep `Member`, "pvremove pending" | Read the message |
-| A crash after `vgremove` | Labels left on the disks; cleared only on the paths the status showed as `Member`; any other labelled disk is never touched | |
+| A crash after `vgremove` | Labels left on the disks; cleared only on the paths the status showed with `wasMember`; any other labelled disk is never touched | |
 | The node is gone for good | Nothing can run there | Switch to `Retain`; the finalizer goes; the disks keep the VG |
 | Switching from `Delete` to `Retain` while deleting | The finalizer goes at once; nothing more is removed | |
 

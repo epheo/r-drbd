@@ -370,6 +370,7 @@ fn deleting(mut p: Pool, policy: ReclaimPolicy, members: &[&str]) -> Pool {
             .map(|&m| model::DeviceStatus {
                 path: m.into(),
                 state: DeviceState::Member,
+                was_member: true,
                 size_bytes: None,
                 model: None,
                 serial: None,
@@ -722,6 +723,48 @@ async fn failed_pvremove_is_retried_never_released() {
     assert_eq!((st.as_str(), reason.as_str()), ("False", "RemoveFailed"));
 }
 
+/// Each pass reads back the rows the one before wrote.
+#[tokio::test]
+async fn a_member_gone_from_sight_is_never_released() {
+    let mut p = pool(&[A]);
+    let x = Arc::new(ScriptedExec::new());
+    x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 0, TAG)]))
+        .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((GIB, 68 * MIB))))
+        .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]));
+    probe(&x);
+    let (w, mut r) = run(&x, disks(), p.clone()).await;
+    let s = status(&w);
+    assert_eq!(s["devices"][0]["wasMember"], true, "{s}");
+    let rows = |s: &serde_json::Value| serde_json::from_value(s["devices"].clone()).unwrap();
+    p = deleting(p, ReclaimPolicy::Delete, &[]);
+    p.status.as_mut().unwrap().devices = rows(&s);
+
+    // The disk reads, but LVM lists neither the VG nor its PV.
+    for pass in 0..3 {
+        x.expect(lvm::cmd::vgs_all(), vgs(&[]))
+            .expect(lvm::cmd::pvs_all(), pvs(&[]))
+            .expect(
+                wipefs_argv("/dev/vdd"),
+                ok(r#"{"signatures": [{"device": "vdd", "offset": "0x218", "type": "LVM2_member", "uuid": "x", "label": null}]}"#),
+            )
+            .expect(
+                lvm::cmd::lvs(VG),
+                crate::storage::fixtures::report_fail("Volume group \"vg1\" not found"),
+            );
+        let w = r.pass(&[Arc::new(p.clone())], &[], &[]).await;
+        x.assert_done();
+        if pass == 0 {
+            let s = status(&w);
+            let (st, reason, _) = released(&s).unwrap();
+            assert_eq!((st.as_str(), reason.as_str()), ("False", "RemoveBlocked"));
+            assert_eq!(s["devices"][0]["state"], "NotEmpty");
+            p.status = Some(serde_json::from_value(s).unwrap());
+        } else {
+            assert_eq!(w, Vec::new(), "still blocked, nothing new to say");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_orphan_pv_never_a_member_is_left_alone() {
     let x = Arc::new(ScriptedExec::new());
@@ -831,6 +874,7 @@ async fn unreadable_host_keeps_a_built_pool_on_the_usual_probe() {
         devices: vec![model::DeviceStatus {
             path: A.into(),
             state: DeviceState::Member,
+            was_member: true,
             size_bytes: None,
             model: None,
             serial: None,
