@@ -1,7 +1,7 @@
 //! Volume reconciler: placement and allocation, status aggregation from
 //! the agents' replica entries, deletion.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -16,9 +16,9 @@ use model::{
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::alloc::{self, Entropy, Used};
+use crate::alloc::{self, Entropy, Used, refresh_addresses};
 use crate::pool::Usage;
-use crate::store::Stores;
+use crate::store::{Stores, internal_ip};
 use crate::{Ctx, Memory, has_finalizer, set_finalizer, valid_volume_name};
 
 pub mod reason {
@@ -795,6 +795,7 @@ pub fn converge_attachments(
             pool: None,
             node_id,
             port: Some(port),
+            address: None,
             role: Role::Diskless,
         });
         changed = true;
@@ -990,6 +991,8 @@ struct Placing {
     views: Vec<placer::PoolView>,
     used: Used,
     live_nodes: Vec<String>,
+    /// Every Node with an InternalIP.
+    addresses: BTreeMap<String, String>,
 }
 
 impl Placing {
@@ -1000,6 +1003,12 @@ impl Placing {
             views: pool_views(&pools, usage, &live_nodes),
             used: memory.used(volumes),
             live_nodes,
+            addresses: stores
+                .nodes
+                .state()
+                .iter()
+                .filter_map(|n| Some((n.name_any(), internal_ip(n)?.to_string())))
+                .collect(),
         }
     }
 
@@ -1013,6 +1022,12 @@ impl Placing {
         {
             view.committed_bytes = view.committed_bytes.saturating_add(size);
         }
+    }
+
+    /// `a` with the address of every node, so its agents can start at once.
+    fn addressed<'a>(&self, a: &'a mut Assignment) -> &'a Assignment {
+        refresh_addresses(a, &self.addresses);
+        a
     }
 
     fn record(&mut self, a: &Assignment, size: u64) {
@@ -1267,7 +1282,8 @@ async fn reconcile(
         return;
     }
     match place(ctx, placing, v) {
-        Placement::Assign(a) => match write_assignment(api, v, &a).await {
+        Placement::Assign(mut a) => match write_assignment(api, v, placing.addressed(&mut a)).await
+        {
             Outcome::Applied => {
                 placing.record(&a, v.spec.size_bytes);
                 memory.remember(v, a);
@@ -1321,8 +1337,8 @@ fn lost_source(src: &model::VolumeSource, snap: Option<&Snapshot>) -> bool {
     })
 }
 
-/// Converges the diskless entries of a DRBD volume to spec.attachments;
-/// returns the assignment the rest of the pass works with and the
+/// Converges the diskless entries of a DRBD volume to spec.attachments and
+/// every entry's address to its Node; returns the assignment the rest of the pass works with and the
 /// attached nodes left without a replica, sorted by node.
 async fn converge(
     memory: &mut Memory,
@@ -1337,9 +1353,11 @@ async fn converge(
     let (next, mut failed) =
         converge_attachments(&a, &v.spec.attachments, &v.spec.evict, &placing.used);
     failed.sort_by(|x, y| x.node.cmp(&y.node));
-    let Some(next) = next else {
+    let converged = next.is_some();
+    let mut next = next.unwrap_or_else(|| a.clone());
+    if !refresh_addresses(&mut next, &placing.addresses) && !converged {
         return (a, failed);
-    };
+    }
     match write_assignment(api, v, &next).await {
         Outcome::Applied => {
             placing.used.add(&next);
@@ -1546,10 +1564,10 @@ async fn evict_step(
         }
         crate::evict::Step::Move {
             node,
-            next,
+            mut next,
             diskful,
             event,
-        } => match write_assignment(api, v, &next).await {
+        } => match write_assignment(api, v, placing.addressed(&mut next)).await {
             Outcome::Applied => {
                 placing.used.add(&next);
                 if let Some((n, p)) = &diskful {
@@ -1575,10 +1593,10 @@ async fn add_tiebreaker(
     api: &Api<Volume>,
     v: &Volume,
     node: &str,
-    next: Assignment,
+    mut next: Assignment,
 ) {
     let name = v.name_any();
-    match write_assignment(api, v, &next).await {
+    match write_assignment(api, v, placing.addressed(&mut next)).await {
         Outcome::Applied => {
             placing.used.add(&next);
             memory.remember(v, next);
@@ -2230,6 +2248,7 @@ mod tests {
                     pool: (*role == Role::Diskful).then(|| format!("p-{n}")),
                     node_id: u8::try_from(i).unwrap(),
                     port: None,
+                    address: None,
                     role: *role,
                 })
                 .collect(),
@@ -3054,6 +3073,7 @@ mod tests {
             pool: None,
             node_id: 3,
             port: None,
+            address: None,
             role: Role::Diskless,
         });
         let s = aggregate(
@@ -3116,6 +3136,7 @@ mod tests {
                 pool: Some("p".into()),
                 node_id: 0,
                 port: Some(11000),
+                address: None,
                 role: Role::Diskful,
             }],
             minor: Some(50001),
@@ -3176,6 +3197,7 @@ mod tests {
             pool: None,
             node_id: 3,
             port: Some(11000),
+            address: None,
             role: Role::Diskless,
         });
         let full: Vec<Assignment> = model::keys::PORT_RANGE
@@ -3185,6 +3207,7 @@ mod tests {
                     pool: Some("p".into()),
                     node_id: 0,
                     port: Some(port),
+                    address: None,
                     role: Role::Diskful,
                 }],
                 minor: None,
@@ -3223,6 +3246,7 @@ mod tests {
                 pool: None,
                 node_id: id,
                 port: Some(11000),
+                address: None,
                 role: if id == 7 {
                     Role::Diskless
                 } else {
@@ -3633,6 +3657,7 @@ mod tests {
                 pool: Some("p1".into()),
                 node_id: 0,
                 port: None,
+                address: None,
                 role: Role::Diskful,
             }],
             minor: None,
@@ -3882,6 +3907,7 @@ mod tests {
             pool: None,
             node_id: 3,
             port: None,
+            address: None,
             role: Role::Diskless,
         });
         let mut r = healthy();

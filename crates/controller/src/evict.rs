@@ -256,6 +256,7 @@ fn add_tiebreaker(i: &Input<'_>, next: &mut Assignment) -> Option<String> {
         pool: None,
         node_id,
         port: Some(port),
+        address: None,
         role: Role::Tiebreaker,
     });
     Some(node)
@@ -337,6 +338,7 @@ fn move_diskful(i: &Input<'_>, gone: &AssignedReplica) -> Step {
             pool: Some(chosen.pool.clone()),
             node_id,
             port,
+            address: None,
             role: Role::Diskful,
         });
     }

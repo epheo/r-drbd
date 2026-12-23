@@ -183,6 +183,13 @@ pub struct AssignedReplica {
     /// DRBD listen port on this node; absent for replicas 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// The Node's InternalIP, its DRBD address. Follows the Node while that
+    /// exists and stays once it is deleted: the peers of a dead node still
+    /// need its connection in their DRBD configuration, where it counts
+    /// for quorum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 45))]
+    pub address: Option<String>,
     pub role: Role,
 }
 

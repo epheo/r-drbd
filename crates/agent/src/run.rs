@@ -565,7 +565,6 @@ impl Work for LoopWork {
 
     async fn pass(&mut self) {
         let (rec, stores, node) = (&mut self.rec, &self.stores, &self.node);
-        rec.set_addresses(addresses(stores));
         rec.set_peer_leases(peer_leases(stores));
         let pools = stores.pools.state();
         let has_pool = pools.iter().any(|p| &p.spec.node == node);
@@ -613,15 +612,6 @@ fn peer_leases(stores: &watch::Stores) -> BTreeMap<String, crate::peer::PeerLeas
                 },
             ))
         })
-        .collect()
-}
-
-fn addresses(stores: &watch::Stores) -> BTreeMap<String, std::net::IpAddr> {
-    stores
-        .nodes
-        .state()
-        .iter()
-        .filter_map(|n| Some((n.name_any(), drbd::internal_ip(n)?)))
         .collect()
 }
 

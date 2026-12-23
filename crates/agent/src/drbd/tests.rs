@@ -268,6 +268,10 @@ fn replica(node: &str, id: u8, role: Role) -> AssignedReplica {
         pool: (role == Role::Diskful).then(|| "p".to_owned()),
         node_id: id,
         port: Some(11000 + u16::from(id)),
+        address: Some(match node {
+            "node-d" => "fd00::4".into(),
+            _ => format!("10.0.0.1{}", id + 1),
+        }),
         role,
     }
 }
@@ -286,18 +290,6 @@ fn assignment() -> Assignment {
     }
 }
 
-fn addresses() -> BTreeMap<String, IpAddr> {
-    [
-        ("node-a", "10.0.0.11"),
-        ("node-b", "10.0.0.12"),
-        ("node-c", "10.0.0.13"),
-        ("node-d", "fd00::4"),
-    ]
-    .into_iter()
-    .map(|(n, ip)| (n.to_owned(), ip.parse().unwrap()))
-    .collect()
-}
-
 const ALL: Features = Features {
     tiebreaker: true,
     discard_granularity: true,
@@ -306,14 +298,13 @@ const ALL: Features = Features {
 
 #[test]
 fn resource_as_each_node_sees_it() {
-    let (a, addr) = (assignment(), addresses());
+    let a = assignment();
     let tb = FileInputs {
         node: "node-c",
         host_name: "node-c",
         volume: "pvc-1",
         assignment: &a,
         backing: None,
-        addresses: &addr,
         chunk_bytes: Some(65536),
         access_mode: model::AccessMode::ReadWriteOnce,
     };
@@ -357,25 +348,35 @@ fn resource_as_each_node_sees_it() {
         resource(&no_lv).unwrap_err(),
         "diskful replica without a backing LV"
     );
-    let mut missing = addr.clone();
-    missing.remove("node-b");
-    let gap = FileInputs {
-        addresses: &missing,
-        ..diskful
-    };
-    assert_eq!(resource(&gap).unwrap_err(), "node node-b has no InternalIP");
+    for (address, want) in [
+        (
+            None,
+            "assignment has no address for node node-b: no InternalIP?",
+        ),
+        (
+            Some("node-b"),
+            "address \"node-b\" of node node-b: invalid IP address syntax",
+        ),
+    ] {
+        let mut a = assignment();
+        a.replicas[1].address = address.map(str::to_owned);
+        let gap = FileInputs {
+            assignment: &a,
+            ..diskful.clone()
+        };
+        assert_eq!(resource(&gap).unwrap_err(), want);
+    }
 }
 
 #[test]
 fn local_on_section_uses_the_host_name() {
-    let (a, addr) = (assignment(), addresses());
+    let a = assignment();
     let i = FileInputs {
         node: "node-a",
         host_name: "host-a.example",
         volume: "pvc-1",
         assignment: &a,
         backing: Some("/dev/vg/pvc-1"),
-        addresses: &addr,
         chunk_bytes: None,
         access_mode: model::AccessMode::ReadWriteOnce,
     };
@@ -402,14 +403,13 @@ fn files_candidate_install_remove() {
     let dir = std::env::temp_dir().join(format!("agent-resfiles-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let f = ResFiles::new(&dir);
-    let (a, addr) = (assignment(), addresses());
+    let a = assignment();
     let inputs = FileInputs {
         node: "node-c",
         host_name: "node-c",
         volume: "pvc-1",
         assignment: &a,
         backing: None,
-        addresses: &addr,
         chunk_bytes: None,
         access_mode: model::AccessMode::ReadWriteOnce,
     };

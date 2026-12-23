@@ -143,6 +143,17 @@ impl Stores {
     }
 }
 
+/// The first InternalIP, the node's DRBD address.
+pub fn internal_ip(node: &Node) -> Option<std::net::IpAddr> {
+    node.status
+        .as_ref()?
+        .addresses
+        .as_ref()?
+        .iter()
+        .filter(|a| a.type_ == "InternalIP")
+        .find_map(|a| a.address.parse().ok())
+}
+
 fn cordoned(node: &Node) -> bool {
     node.spec
         .as_ref()
@@ -227,9 +238,11 @@ fn slim_node(node: &mut Node) {
     }
 }
 
-/// What a Node update must change to wake the passes: Ready and the cordon.
-fn node_facts(node: &Node) -> (bool, bool) {
-    (node_ready(node), cordoned(node))
+/// What a Node update must change to wake the passes.
+type NodeFacts = (bool, bool, Option<std::net::IpAddr>);
+
+fn node_facts(node: &Node) -> NodeFacts {
+    (node_ready(node), cordoned(node), internal_ip(node))
 }
 
 /// `watched`: an update wakes the passes only when it changes this value;
@@ -408,10 +421,10 @@ mod tests {
     }
 
     #[test]
-    fn a_node_wakes_only_on_readiness_cordon_and_existence() {
+    fn a_node_wakes_only_on_the_facts_passes_read() {
         use watcher::Event::{Apply, Delete, Init, InitApply, InitDone};
         let mut last = HashMap::new();
-        let w = Some(node_facts as fn(&Node) -> (bool, bool));
+        let w = Some(node_facts as fn(&Node) -> NodeFacts);
         let mut wakes = |e: watcher::Event<Node>| wakes(&mut last, w, &e);
         assert!(!wakes(Init));
         assert!(!wakes(InitApply(node("n1", "True", "a"))));
@@ -422,6 +435,15 @@ mod tests {
         off.spec.get_or_insert_default().unschedulable = Some(true);
         assert!(wakes(Apply(off)), "cordoned");
         assert!(wakes(Apply(node("n1", "False", "b"))), "uncordoned");
+        let mut moved = node("n1", "False", "b");
+        moved.status.get_or_insert_default().addresses = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "type": "InternalIP", "address": "10.0.0.9",
+            }))
+            .expect("address"),
+        ]);
+        assert!(wakes(Apply(moved)), "new address");
+        assert!(wakes(Apply(node("n1", "False", "b"))), "address gone");
         assert!(wakes(Apply(node("n2", "False", "a"))), "new node");
         assert!(wakes(Delete(node("n2", "False", "a"))));
         assert!(wakes(Apply(node("n2", "False", "a"))), "back after delete");

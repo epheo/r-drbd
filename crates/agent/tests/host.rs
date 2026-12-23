@@ -470,6 +470,7 @@ fn volume(name: &str, size: u64, source: Option<&str>) -> Volume {
                     pool: Some("test-host-pool".into()),
                     node_id: 0,
                     port: None,
+                    address: None,
                     role: Role::Diskful,
                 }],
                 minor: None,

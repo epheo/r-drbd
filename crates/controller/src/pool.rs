@@ -288,6 +288,7 @@ mod tests {
                     pool: Some((*pool).into()),
                     node_id: u8::try_from(i).unwrap(),
                     port: None,
+                    address: None,
                     role: Role::Diskful,
                 })
                 .collect(),

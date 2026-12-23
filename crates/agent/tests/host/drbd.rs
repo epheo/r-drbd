@@ -308,6 +308,7 @@ fn group(
                     pool: (s.role == Role::Diskful).then(|| "test-host-pool".to_owned()),
                     node_id: u8::try_from(j).unwrap(),
                     port: Some(s.port),
+                    address: Some(addr(me, j).to_string()),
                     role: s.role,
                 })
                 .collect();
@@ -341,14 +342,9 @@ fn group(
             let mut env = DrbdEnv::new(Some(h.features), RES_DIR, h.tracker.clone());
             env.init_wait = Duration::from_secs(3);
             let live = Arc::new(MemberLive::default());
-            let mut rec = Reconciler::new(h.node.clone(), h.exec.clone())
+            let rec = Reconciler::new(h.node.clone(), h.exec.clone())
                 .with_drbd(env)
                 .with_live(live.clone());
-            rec.set_addresses(
-                (0..specs.len())
-                    .map(|j| (name_of(me, j), addr(me, j)))
-                    .collect(),
-            );
             Member {
                 res: s.res,
                 minor: s.minor,
