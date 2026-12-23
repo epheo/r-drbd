@@ -29,8 +29,13 @@ rules:
     resources: ["pools/status", "volumes/status", "snapshots/status"]
     verbs: ["get", "update", "patch"]
   - apiGroups: [""]
-    resources: ["nodes", "persistentvolumeclaims"]
+    resources: ["nodes"]
     verbs: ["get", "list", "watch"]
+  # update: csi-provisioner sends a claim no node has room for back to the
+  # scheduler by removing its selected-node annotation.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "update"]
   # csi-resizer lists pods to find the ones using a PVC being expanded.
   - apiGroups: [""]
     resources: ["pods"]

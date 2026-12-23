@@ -963,7 +963,11 @@ impl Placing {
     }
 }
 
-fn pool_views(pools: &[Arc<Pool>], usage: &Usage, live_nodes: &[String]) -> Vec<placer::PoolView> {
+pub fn pool_views(
+    pools: &[Arc<Pool>],
+    usage: &Usage,
+    live_nodes: &[String],
+) -> Vec<placer::PoolView> {
     pools
         .iter()
         .map(|p| crate::pool::view(p, usage, live_nodes))
@@ -1930,7 +1934,7 @@ fn ready_snapshot<'a>(snap: Option<&'a Snapshot>, wanted: &str) -> Result<&'a Sn
 }
 
 /// The restore's diskful replicas: the snapshot's holders, one for a local
-/// volume (the first usable one on the pinned node, if any), all of them
+/// volume (the first with room, on the pinned node if any), all of them
 /// for a replicated one. Each must be usable and fit the volume's full size.
 /// A holder whose Node object is gone took its copy with it.
 fn restore_holders(
@@ -1986,7 +1990,15 @@ fn restore_holders(
     }
     let view = |(n, p): &(String, String)| views.iter().find(|x| x.name == *p && x.node == *n);
     let unusable = |h: &(String, String)| !view(h).is_some_and(placer::usable);
-    if local && let Some(i) = holders.iter().position(|h| !unusable(h)) {
+    let fits = |h: &(String, String)| view(h).is_some_and(|p| placer::fits(p, v.spec.size_bytes));
+    // One that is full still names itself in the message below.
+    let one = |h: &(String, String)| !unusable(h) && fits(h);
+    if local
+        && let Some(i) = holders
+            .iter()
+            .position(one)
+            .or_else(|| holders.iter().position(|h| !unusable(h)))
+    {
         holders = vec![holders.swap_remove(i)];
     }
     if let Some((n, p)) = holders.iter().find(|h| unusable(h)) {
@@ -2001,7 +2013,7 @@ fn restore_holders(
     // Every replica at full size, like a new volume: only the initial
     // node keeps its copy's shared blocks, the others fill in full.
     for h in &holders {
-        if !view(h).is_some_and(|p| placer::fits(p, v.spec.size_bytes)) {
+        if !fits(h) {
             let room = view(h).map_or(0, placer::room);
             return Err(Placement::Wait(Cond::new(
                 FALSE,
@@ -3474,6 +3486,15 @@ mod tests {
         assert_eq!(got(&v, &views), Ok(vec!["n2".into()]));
         views[1].live = false;
         assert!(got(&v, &views).unwrap_err().contains("holder n1/p1"));
+        // A full one is passed over.
+        for w in &mut views {
+            w.live = true;
+        }
+        views[0].free_bytes = 0;
+        assert_eq!(got(&v, &views), Ok(vec!["n2".into()]));
+        views[1].free_bytes = 0;
+        assert!(got(&v, &views).unwrap_err().starts_with("pool n1/p1: room"));
+        views[0].live = false;
         // Pinned to a node: only that holder.
         views[1].live = true;
         v.spec.node = Some("n1".into());

@@ -526,34 +526,29 @@ impl Csi {
                     )));
                 }
                 size = Some(size.unwrap_or(0).max(snap_size));
-                // Restores land where the snapshot lives: a local one on a
-                // holder in the requisite topology, one with a live agent
-                // first.
+                // Restores land where the snapshot lives.
                 let holders = crate::volume::snapshot_holders(&snap);
                 if local && !holders.is_empty() {
-                    let requisite = req
-                        .accessibility_requirements
-                        .as_ref()
-                        .map_or_default(|t| t.requisite.as_slice());
-                    let mut allowed: Vec<String> = holders
+                    let topology = req.accessibility_requirements.as_ref();
+                    let requisite = topology.map_or_default(|t| t.requisite.as_slice());
+                    let allowed: Vec<(String, String)> = holders
                         .into_iter()
-                        .map(|(n, _)| n)
-                        .filter(|n| {
+                        .filter(|(n, _)| {
                             requisite.is_empty()
-                                || requisite
-                                    .iter()
-                                    .any(|t| t.segments.get(TOPOLOGY_KEY) == Some(n))
+                                || requisite.iter().any(|t| topology_node(t) == Some(n))
                         })
                         .collect();
-                    if allowed.is_empty() {
+                    let preferred = topology
+                        .and_then(|t| t.preferred.first())
+                        .and_then(topology_node);
+                    holder_node =
+                        best_holder(&allowed, &self.views(), size.unwrap_or(0), preferred);
+                    if holder_node.is_none() {
                         self.discard_unassigned(name, None).await;
                         return Err(Status::resource_exhausted(format!(
                             "snapshot {id} lives outside the requisite topology"
                         )));
                     }
-                    let live = self.stores.live_nodes();
-                    allowed.sort_by_key(|n| live.binary_search(n).is_err());
-                    holder_node = allowed.into_iter().next();
                 }
                 Some(VolumeSource {
                     snapshot: id.to_owned(),
@@ -749,6 +744,22 @@ impl Csi {
         }
     }
 
+    /// Assignments only the reconciler has in memory are missed; a newer
+    /// one lands in the store within a pass.
+    fn usage(&self) -> crate::pool::Usage {
+        let volumes = Stores::sorted(&self.stores.volumes);
+        crate::pool::usage(&volumes, &crate::Memory::default())
+    }
+
+    /// The Pools as placement sees them.
+    fn views(&self) -> Vec<placer::PoolView> {
+        crate::volume::pool_views(
+            &Stores::sorted(&self.stores.pools),
+            &self.usage(),
+            &self.stores.live_nodes(),
+        )
+    }
+
     async fn wait_gone(&self, what: &str, gone: impl Fn(&Stores) -> bool) -> Result<(), Status> {
         wait::until(&self.stores, self.cfg.ready_timeout, |s| {
             gone(s).then_some(())
@@ -830,8 +841,8 @@ impl Controller for Csi {
                 .accessibility_requirements
                 .as_ref()
                 .and_then(|t| t.preferred.first())
-                .and_then(|t| t.segments.get(TOPOLOGY_KEY))
-                .cloned();
+                .and_then(topology_node)
+                .map(str::to_owned);
         }
         let spec = VolumeSpec {
             size_bytes: size,
@@ -1167,6 +1178,11 @@ impl Controller for Csi {
                 Err(e) => return Err(kube_status("deleting failed snapshot", &e)),
             }
             self.wait_snapshot_gone(&name).await?;
+            // Said once before a new attempt: the sidecar holds the delete
+            // of a VolumeSnapshot back until it hears a final answer.
+            if crate::snapshot::gave_up_waiting(&snap, self.cfg.pending_timeout) {
+                return Err(snapshot_failed(&name, &snap));
+            }
             snap = self.ensure_snapshot(&name, &source).await?;
         }
         let uid = snap.metadata.uid.clone();
@@ -1180,38 +1196,38 @@ impl Controller for Csi {
                 // Ready without its size lost its status: not ready.
                 Some(SnapshotPhase::Ready) if st.size_bytes.is_some() => Some(Ok(snap.clone())),
                 Some(SnapshotPhase::Failed | SnapshotPhase::Unknown) => {
-                    Some(Err(Status::internal(format!(
-                        "snapshot {name} failed: {}",
-                        st.last_error.as_deref().unwrap_or("unknown error")
-                    ))))
+                    Some(Err(snapshot_failed(&name, &snap)))
                 }
                 _ => None,
             }
         })
         .await
         .transpose()?;
-        let current = ready
-            .as_deref()
-            .cloned()
-            .or_else(|| self.stores.snapshot(&name).as_deref().cloned())
-            .unwrap_or(snap);
-        let status = current.status.clone().unwrap_or_default();
-        let size = status
-            .size_bytes
-            .or_else(|| self.stores.volume(&source).map(|v| v.spec.size_bytes))
-            .unwrap_or(0);
+        // A success with ready_to_use false tells the caller the data is cut,
+        // and it may thaw its application. This one makes the sidecar ask
+        // again, a deleted VolumeSnapshot's too, so no copy is left behind.
+        let Some(ready) = ready else {
+            let why = self
+                .stores
+                .snapshot(&name)
+                .and_then(|s| s.status.as_ref()?.last_error.clone())
+                .map_or_else(String::new, |e| format!(": {e}"));
+            return Err(Status::deadline_exceeded(format!(
+                "snapshot {name} is not Ready yet{why}"
+            )));
+        };
+        let status = ready.status.clone().unwrap_or_default();
         let created = status
             .created_at
-            .map(|t| t.0)
-            .or_else(|| current.metadata.creation_timestamp.as_ref().map(|t| t.0))
-            .unwrap_or_else(k8s_openapi::jiff::Timestamp::now);
+            .or_else(|| ready.metadata.creation_timestamp.clone())
+            .map_or_else(k8s_openapi::jiff::Timestamp::now, |t| t.0);
         Ok(Response::new(CreateSnapshotResponse {
             snapshot: Some(::csi::v1::Snapshot {
-                size_bytes: to_i64(size),
+                size_bytes: to_i64(status.size_bytes.unwrap_or(0)),
                 snapshot_id: name,
                 source_volume_id: source,
                 creation_time: Some(timestamp(created)),
-                ready_to_use: ready.is_some(),
+                ready_to_use: true,
                 group_snapshot_id: String::new(),
             }),
         }))
@@ -1270,10 +1286,7 @@ impl Controller for Csi {
                     "volume {name}: snapshot {snap} is in its round; retry"
                 )));
             }
-            // Assignments only the reconciler has in memory are missed; a
-            // newer one lands in the store within a pass.
-            let volumes = Stores::sorted(&self.stores.volumes);
-            let usage = crate::pool::usage(&volumes, &crate::Memory::default());
+            let usage = self.usage();
             let pools = Stores::sorted(&self.stores.pools);
             if let Some(why) = crate::pool::resize_refusal(&v, wanted, &pools, &usage) {
                 return Err(Status::resource_exhausted(format!("volume {name}: {why}")));
@@ -1398,6 +1411,41 @@ fn ready_outcome(name: &str, v: Arc<Volume>, generation: i64, requested: u64) ->
     }
 }
 
+fn topology_node(t: &::csi::v1::Topology) -> Option<&str> {
+    t.segments.get(TOPOLOGY_KEY).map(String::as_str)
+}
+
+/// The holder a local restore goes to: one that can take it, then the
+/// scheduler's node, then by name.
+fn best_holder(
+    holders: &[(String, String)],
+    views: &[placer::PoolView],
+    size_bytes: u64,
+    preferred: Option<&str>,
+) -> Option<String> {
+    let view = |n: &str, p: &str| views.iter().find(|v| v.node == n && v.name == p);
+    holders
+        .iter()
+        .min_by_key(|(n, p)| {
+            let v = view(n, p);
+            (
+                !v.is_some_and(placer::usable),
+                !v.is_some_and(|v| placer::fits(v, size_bytes)),
+                preferred != Some(n.as_str()),
+                n,
+            )
+        })
+        .map(|(n, _)| n.clone())
+}
+
+fn snapshot_failed(name: &str, s: &Snapshot) -> Status {
+    let why = s.status.as_ref().and_then(|s| s.last_error.as_deref());
+    Status::internal(format!(
+        "snapshot {name} failed: {}",
+        why.unwrap_or("unknown error")
+    ))
+}
+
 /// Refuses at once what the wait for a device would only time out on.
 fn may_attach(v: &Volume, node: &str) -> Result<(), Status> {
     // The reconciler never gives it a replica.
@@ -1431,6 +1479,40 @@ fn split_refusal(v: &Volume, node: &str) -> Option<Status> {
 mod tests {
     use super::*;
     use ::csi::v1::volume_capability::{BlockVolume, MountVolume};
+
+    #[test]
+    fn a_local_restore_goes_where_it_fits() {
+        const G: u64 = 1 << 30;
+        let view = |node: &str, free: u64| placer::PoolView {
+            name: format!("p-{node}"),
+            node: node.into(),
+            tier: "fast".into(),
+            live: true,
+            available: true,
+            total_bytes: 100 * G,
+            free_bytes: free,
+            committed_bytes: 0,
+            overcommit_percent: 100,
+            reserve_percent: 0,
+        };
+        let holders: Vec<(String, String)> = ["n1", "n2", "n3"]
+            .iter()
+            .map(|n| ((*n).to_owned(), format!("p-{n}")))
+            .collect();
+        let mut views = vec![view("n1", 0), view("n2", 50 * G), view("n3", 50 * G)];
+        let best = |views: &[placer::PoolView], preferred| {
+            best_holder(&holders, views, 10 * G, preferred).unwrap()
+        };
+        assert_eq!(best(&views, None), "n2");
+        assert_eq!(best(&views, Some("n3")), "n3", "the pod's node");
+        assert_eq!(best(&views, Some("n1")), "n2", "full");
+        views[1].live = false;
+        assert_eq!(best(&views, Some("n2")), "n3", "down");
+        // None can take it: a node all the same, for the message.
+        views[2].free_bytes = 0;
+        assert_eq!(best(&views, None), "n1");
+        assert_eq!(best_holder(&[], &views, G, None), None);
+    }
 
     #[test]
     fn create_never_returns_a_volume_below_its_size() {

@@ -47,6 +47,8 @@ pub struct Config {
     /// Lease holder identity: the pod name or the hostname; `run` makes it
     /// unique per process.
     pub identity: String,
+    /// Bound of the wait for a snapshot round to start.
+    pub pending_timeout: Duration,
     /// Bound of the snapshot take round.
     pub take_timeout: Duration,
     /// Bound of the snapshot suspend round. Never above
@@ -73,6 +75,7 @@ impl Config {
             namespace: namespace.into(),
             csi_endpoint: csi_endpoint.into(),
             identity: identity.into(),
+            pending_timeout: snapshot::PENDING_BOUND,
             take_timeout: model::snapshot::TAKE_BOUND,
             suspend_timeout: model::snapshot::SUSPEND_BOUND,
             ready_timeout: Duration::from_secs(30),

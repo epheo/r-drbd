@@ -345,6 +345,67 @@ fn restore(
     req
 }
 
+/// Never a success before the cut: a caller that froze its application
+/// would thaw it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_that_cannot_start_is_never_a_success() {
+    let assets = require_envtest!();
+    support::init_tracing();
+    let env = Env::start(&assets).await;
+    let client = env.client().await;
+    node(&client, "n1", true).await;
+    pool(&client, "p1", "n1", "fast", 100 * GIB).await;
+    let mut cfg = support::config(&env, "ctl");
+    cfg.pending_timeout = Duration::from_secs(4);
+    cfg.ready_timeout = Duration::from_secs(1);
+    let _ctl = support::spawn(env.clients().await, cfg.clone());
+    // No agent reports, so the Volume never gets Ready.
+    let _agent = FakeAgent::new(&client, "n1");
+    support::create_volume(&client, "vol", support::volume_spec(GIB, 1, "fast")).await;
+    let (stores, watchers) = controller::store::start(
+        client.clone(),
+        support::NAMESPACE,
+        controller::store::LEASE_STALE,
+    );
+    let _watchers = tokio::spawn(watchers);
+    stores.wait_ready().await.unwrap();
+    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let take = async || {
+        svc.create_snapshot(Request::new(CreateSnapshotRequest {
+            source_volume_id: "vol".into(),
+            name: "snap".into(),
+            ..CreateSnapshotRequest::default()
+        }))
+        .await
+        .unwrap_err()
+    };
+    let e = take().await;
+    assert_eq!(e.code(), Code::DeadlineExceeded, "{e}");
+    assert!(
+        e.message().starts_with("snapshot snap is not Ready yet"),
+        "{e}"
+    );
+    let first = support::get_snapshot(&client, "snap").await.unwrap();
+
+    // Given up between two calls: the next one says so, for good.
+    support::snapshot_where(&client, "snap", |s| {
+        support::snap_phase(s) == Some(model::SnapshotPhase::Failed)
+    })
+    .await;
+    let e = take().await;
+    assert_eq!(e.code(), Code::Internal, "{e}");
+    assert!(
+        e.message()
+            .contains("not started within 4 s: volume vol is not Ready"),
+        "{e}"
+    );
+    assert!(support::get_snapshot(&client, "snap").await.is_none());
+    // Still wanted: a new attempt.
+    assert_eq!(take().await.code(), Code::DeadlineExceeded);
+    let again = support::get_snapshot(&client, "snap").await.unwrap();
+    assert_ne!(again.metadata.uid, first.metadata.uid);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn wffc_reschedule_and_restore_topology() {
