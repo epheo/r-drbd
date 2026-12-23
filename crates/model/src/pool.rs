@@ -133,6 +133,10 @@ pub enum DeviceState {
 pub struct DeviceStatus {
     pub path: String,
     pub state: DeviceState,
+    /// The disk was a PV of this Pool's own VG and has not read Blank since:
+    /// it can still hold the VG while it is Missing or unreadable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_member: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

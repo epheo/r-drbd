@@ -28,6 +28,9 @@ pub fn version() -> Vec<String> {
     vec!["lvm".to_owned(), "version".to_owned()]
 }
 
+/// First release that knows devices files.
+pub const DEVICES_FILE_VERSION: (u32, u32, u32) = (2, 3, 12);
+
 /// The LVM version from [`version`] output, e.g. `LVM version: 2.03.41(2)`.
 pub fn parse_version(stdout: &str) -> Option<(u32, u32, u32)> {
     let v = stdout

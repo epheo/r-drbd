@@ -315,6 +315,10 @@
                                 "Blank"
                               ],
                               "type": "string"
+                            },
+                            "wasMember": {
+                              "description": "The disk was a PV of this Pool's own VG and has not read Blank since:\nit can still hold the VG while it is Missing or unreadable.",
+                              "type": "boolean"
                             }
                           },
                           "required": [

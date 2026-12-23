@@ -70,6 +70,14 @@ async fn nodedisks_created_then_patched() {
     assert_eq!(s, next);
     assert_eq!(s.blank, 0);
 
+    // A message goes once the pass that ended it is written.
+    let mut cut = next.clone();
+    cut.message = Some("scan stopped".into());
+    for wanted in [&cut, &next] {
+        assert_eq!(sink.write(wanted).await, Ok(true));
+        assert_eq!(api.get("n1").await.unwrap().status.as_ref(), Some(wanted));
+    }
+
     // A node without its Node object gets no NodeDisks.
     let ghost = KubeSink::new(client.clone(), "ghost".into());
     let none = ghost.write(&first).await;

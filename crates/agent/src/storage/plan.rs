@@ -2,8 +2,6 @@
 //! Pure: the caller observes, asks for one step, runs it and observes
 //! again, so a crash between any two steps resumes from what is there.
 
-use std::collections::BTreeSet;
-
 use lvm::report::{PoolLv, VgFull};
 use model::{DeviceState, DeviceStatus};
 
@@ -319,23 +317,21 @@ pub enum Release {
 
 /// `lvs`: names of the visible LVs of the VG, the thin pool's included,
 /// with whether the thin pool is active. `orphans`: listed paths that are
-/// PVs without a VG and that this Pool's status last showed as Member.
-/// `devices`: this look's rows of the listed paths; `members`: the paths
-/// the status last showed as Member.
+/// PVs without a VG and were members. `devices`: this look's rows of the
+/// listed paths.
 pub fn release(
     t: &Target<'_>,
     vg: Option<&VgFull>,
     lvs: &[(String, bool)],
     orphans: &[String],
     devices: &[DeviceStatus],
-    members: &BTreeSet<&str>,
 ) -> Result<Release, String> {
     let Some(vg) = vg else {
         if !orphans.is_empty() {
             return Ok(Release::RemovePvs(orphans.to_vec()));
         }
         // No VG in sight is no proof: its disks may be hidden or gone.
-        let held = unreleased(devices, members);
+        let held = unreleased(devices);
         if held.is_empty() {
             return Ok(Release::Done);
         }
@@ -376,16 +372,16 @@ pub fn release(
     })
 }
 
-/// Rows that do not prove the disk free of the VG. A member must read
-/// Blank; another path may also be gone or hold something else, since no
-/// VG of ours was ever built on it. A disk that cannot be read proves nothing.
-fn unreleased<'a>(devices: &'a [DeviceStatus], members: &BTreeSet<&str>) -> Vec<&'a DeviceStatus> {
+/// Rows of disks that may still hold the VG. A path that never was a
+/// member proves nothing either way: held, it would block for good, since
+/// `devices` cannot shrink.
+fn unreleased(devices: &[DeviceStatus]) -> Vec<&DeviceStatus> {
     devices
         .iter()
         .filter(|d| match d.state {
             DeviceState::Blank => false,
-            DeviceState::Missing | DeviceState::NotEmpty => members.contains(d.path.as_str()),
-            DeviceState::Member | DeviceState::Busy | DeviceState::NotADisk => true,
+            DeviceState::Member => true,
+            _ => d.was_member,
         })
         .collect()
 }
@@ -460,6 +456,7 @@ mod tests {
         DeviceStatus {
             path: path.into(),
             state,
+            was_member: false,
             size_bytes: None,
             model: None,
             serial: None,
@@ -692,24 +689,23 @@ mod tests {
 
     #[test]
     fn release_rows() {
-        let none = BTreeSet::new();
         let ours = vg(8 * GIB, 0, TAG);
         let lv = |n: &str, active: bool| (n.to_owned(), active);
         assert_eq!(
-            release(&T, Some(&ours), &[lv("thin", true)], &[], &[], &none),
+            release(&T, Some(&ours), &[lv("thin", true)], &[], &[]),
             Ok(Release::Deactivate)
         );
         assert_eq!(
-            release(&T, Some(&ours), &[lv("thin", false)], &[], &[], &none),
+            release(&T, Some(&ours), &[lv("thin", false)], &[], &[]),
             Ok(Release::RemovePool)
         );
         assert_eq!(
-            release(&T, Some(&ours), &[], &[], &[], &none),
+            release(&T, Some(&ours), &[], &[], &[]),
             Ok(Release::RemoveVg)
         );
         // Restart after vgremove: only the recorded members are cleared.
         assert_eq!(
-            release(&T, None, &[], &[A.into()], &[], &none),
+            release(&T, None, &[], &[A.into()], &[]),
             Ok(Release::RemovePvs(vec![A.into()]))
         );
         // Anything else in the VG stops it, named.
@@ -719,52 +715,47 @@ mod tests {
                 Some(&ours),
                 &[lv("thin", true), lv("pvc-1", true), lv("mine", false)],
                 &[],
-                &[],
-                &none
+                &[]
             ),
             Err("volume group vg1 holds LV pvc-1, mine: nothing removed".into())
         );
         let foreign = vg(8 * GIB, 0, &[]);
         assert_eq!(
-            release(&T, Some(&foreign), &[], &[], &[], &none),
+            release(&T, Some(&foreign), &[], &[], &[]),
             Err("volume group vg1 has no tag r-drbd.pool.p1: nothing removed".into())
         );
         let mut partial = vg(8 * GIB, 0, TAG);
         partial.missing_pvs = 2;
-        assert!(release(&T, Some(&partial), &[], &[], &[], &none).is_err());
+        assert!(release(&T, Some(&partial), &[], &[], &[]).is_err());
     }
 
     #[test]
     fn release_without_a_vg_needs_proof() {
         use DeviceState::*;
-        let members: BTreeSet<&str> = [A, B].into();
-        let none = BTreeSet::new();
-        let done = |d: &[DeviceStatus], m: &BTreeSet<&str>| release(&T, None, &[], &[], d, m);
+        let was = |path: &str, state| DeviceStatus {
+            was_member: true,
+            ..row(path, state)
+        };
+        let done = |d: &[DeviceStatus]| release(&T, None, &[], &[], d);
+        assert_eq!(done(&[row(A, Blank), row(B, Blank)]), Ok(Release::Done));
+        // A member must read Blank, whatever hides it.
         assert_eq!(
-            done(&[row(A, Blank), row(B, Blank)], &members),
-            Ok(Release::Done)
-        );
-        // All devices gone: proof only for paths that never were members.
-        assert_eq!(
-            done(&[row(A, Missing), row(B, Missing)], &none),
-            Ok(Release::Done)
-        );
-        let e = done(&[row(A, Missing), row(B, Blank)], &members).unwrap_err();
-        assert_eq!(
-            e,
+            done(&[was(A, Missing), row(B, Blank)]).unwrap_err(),
             format!("volume group vg1 not found, but not every disk reads blank: {A} is Missing")
         );
-        // A disk that still shows the VG (hidden from the VG report).
-        let e = done(&[row(A, Member), row(B, Blank)], &members).unwrap_err();
-        assert!(e.ends_with(&format!("{A} is Member")), "{e}");
-        // A disk that cannot be read.
-        let mut busy = row(B, Busy);
+        for state in [NotEmpty, NotADisk, Busy] {
+            assert!(done(&[was(A, state)]).is_err(), "{state:?}");
+        }
+        let mut busy = was(B, Busy);
         busy.message = Some("open failed".into());
-        let e = done(&[row(A, Blank), busy], &members).unwrap_err();
+        let e = done(&[row(A, Blank), busy]).unwrap_err();
         assert!(e.ends_with(&format!("{B} is Busy: open failed")), "{e}");
-        // Never a member: something else on it is not ours.
-        assert_eq!(done(&[row(A, NotEmpty)], &none), Ok(Release::Done));
-        assert!(done(&[row(A, NotEmpty)], &members).is_err());
-        assert!(done(&[row(C, NotADisk)], &none).is_err());
+        // A disk that still shows the VG (hidden from the VG report).
+        let e = done(&[row(A, Member), row(B, Blank)]).unwrap_err();
+        assert!(e.ends_with(&format!("{A} is Member")), "{e}");
+        // A wrong path never held the VG.
+        for state in [Missing, NotEmpty, NotADisk, Busy] {
+            assert_eq!(done(&[row(C, state)]), Ok(Release::Done), "{state:?}");
+        }
     }
 }

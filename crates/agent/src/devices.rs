@@ -663,6 +663,7 @@ pub async fn check(
             row: DeviceStatus {
                 path: path.clone(),
                 state,
+                was_member: false,
                 size_bytes: sys.map(|s| s.size_bytes).filter(|b| *b > 0),
                 model: sys.and_then(|s| s.model.clone()),
                 serial: sys.and_then(|s| s.serial.clone()),

@@ -2,7 +2,7 @@
 //! one step at a time, and removal under reclaimPolicy Delete. Once the
 //! thin pool is ready the Pool goes on as one on an existing VG.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use kube::ResourceExt;
@@ -74,17 +74,36 @@ impl Look {
             && self.thin.as_ref().is_some_and(|l| l.thin_pool)
     }
 
-    /// Listed paths that are PVs without a VG and were `members`.
-    fn orphans(&self, members: &BTreeSet<&str>) -> Vec<String> {
+    /// The VG `checked` says the disk is a PV of, empty for none.
+    fn pv_vg(&self, c: &Checked) -> Option<&str> {
+        let node = c.node.as_ref()?;
+        self.pvs.get(node).map(String::as_str)
+    }
+
+    /// `before`: the rows as last known. A disk moved to another VG holds
+    /// nothing of ours any more, as a Blank one.
+    fn remember_members(&mut self, before: &[DeviceStatus], t: &Target<'_>) {
+        let ours = self.foreign(t).is_none();
+        let was: Vec<bool> = self
+            .checked
+            .iter()
+            .map(|c| match (c.row.state, self.pv_vg(c)) {
+                (DeviceState::Blank, None) => false,
+                (_, Some(vg)) if vg == t.vg && ours => true,
+                (_, Some(vg)) if !vg.is_empty() && vg != t.vg => false,
+                _ => before.iter().any(|b| b.path == c.row.path && b.was_member),
+            })
+            .collect();
+        for (c, was) in self.checked.iter_mut().zip(was) {
+            c.row.was_member = was;
+        }
+    }
+
+    /// Listed paths that are PVs without a VG and were members.
+    fn orphans(&self) -> Vec<String> {
         self.checked
             .iter()
-            .filter(|c| members.contains(c.row.path.as_str()))
-            .filter(|c| {
-                c.node
-                    .as_ref()
-                    .and_then(|n| self.pvs.get(n))
-                    .is_some_and(String::is_empty)
-            })
+            .filter(|c| c.row.was_member && self.pv_vg(c) == Some(""))
             .map(|c| c.row.path.clone())
             .collect()
     }
@@ -124,6 +143,12 @@ fn pv_list(pvs: &BTreeMap<PathBuf, String>) -> String {
     s.join(", ")
 }
 
+fn devices_of(pool: &Pool) -> &[DeviceStatus] {
+    pool.status
+        .as_ref()
+        .map_or_default(|s| s.devices.as_slice())
+}
+
 /// The host could not be read: for a Pool that showed a member, the usual
 /// probe decides, as for a Pool on an existing VG, and the rows stay. One
 /// that never did can hold no LV yet.
@@ -132,7 +157,7 @@ fn look_failed(pool: &Pool, error: String) -> Outcome {
     let built_once = pool
         .status
         .as_ref()
-        .is_some_and(|s| s.devices.iter().any(|d| d.state == DeviceState::Member));
+        .is_some_and(|s| s.devices.iter().any(|d| d.was_member));
     if built_once {
         return Outcome::default();
     }
@@ -145,15 +170,20 @@ fn look_failed(pool: &Pool, error: String) -> Outcome {
 }
 
 impl Reconciler {
-    async fn look(&self, pool: &Pool, paths: &[String]) -> Result<Look, String> {
-        let (vg_name, thin) = (&pool.spec.vg, &pool.spec.thin_pool);
+    async fn look(
+        &self,
+        paths: &[String],
+        before: &[DeviceStatus],
+        t: &Target<'_>,
+    ) -> Result<Look, String> {
+        let (vg_name, thin) = (t.vg, t.thin);
         let vg = self
             .lvm
             .vgs_all()
             .await
             .map_err(|e| e.to_string())?
             .into_iter()
-            .find(|v| &v.name == vg_name);
+            .find(|v| v.name == vg_name);
         let thin = match &vg {
             Some(_) => self
                 .lvm
@@ -161,7 +191,7 @@ impl Reconciler {
                 .await
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .find(|l| &l.name == thin),
+                .find(|l| l.name == thin),
             None => None,
         };
         let pvs = self
@@ -173,12 +203,14 @@ impl Reconciler {
             .map(|p| (devices::resolved(&p.name), p.vg.unwrap_or_default()))
             .collect();
         let checked = devices::check(self.lvm.exec(), &self.disks, paths, &pvs, vg_name).await;
-        Ok(Look {
+        let mut look = Look {
             vg,
             thin,
             pvs,
             checked,
-        })
+        };
+        look.remember_members(before, t);
+        Ok(look)
     }
 
     pub(super) async fn devices_pool(&mut self, reads: &mut Reads, pool: &Pool) -> Outcome {
@@ -207,7 +239,7 @@ impl Reconciler {
         } else {
             // Retained: look only, never build what is going away.
             let _held = self.lock_disks().await;
-            match self.look(pool, &paths).await {
+            match self.look(&paths, devices_of(pool), &t).await {
                 Ok(l) => Outcome {
                     rows: Some(l.rows()),
                     unready: !l.built(&t),
@@ -246,7 +278,7 @@ impl Reconciler {
             // exclusive open never meets our open or a vgcreate.
             let _held = self.lock_disks().await;
             // Checks right before every step, in the same pass.
-            let look = match self.look(pool, paths).await {
+            let look = match self.look(paths, devices_of(pool), t).await {
                 Ok(l) => l,
                 Err(e) => return look_failed(pool, e),
             };
@@ -384,31 +416,25 @@ impl Reconciler {
     ) -> Outcome {
         let mut out = Outcome::default();
         let status = pool.status.clone().unwrap_or_default();
-        // Recorded while the VG stood: a PV left orphan by a crash after
-        // vgremove is cleared only if it was ours.
-        let members: BTreeSet<&str> = status
-            .devices
-            .iter()
-            .filter(|d| d.state == DeviceState::Member)
-            .map(|d| d.path.as_str())
-            .collect();
+        // Carried from look to look: this pass's vgremove leaves PVs that
+        // the status may not name as members yet.
+        let mut before = status.devices.clone();
         for _ in 0..MAX_STEPS {
             let _held = self.lock_disks().await;
-            let look = match self.look(pool, paths).await {
+            let look = match self.look(paths, &before, t).await {
                 Ok(l) => l,
                 Err(e) => {
                     out.released = Some((condition::FALSE, REASON_REMOVE_FAILED, e));
                     return out;
                 }
             };
-            let orphans = look.orphans(&members);
-            // An ex-member whose label is still there stays Member in the
-            // written rows, or a failed pvremove would be forgotten.
+            let orphans = look.orphans();
             let mut rows = look.rows();
             for r in rows.iter_mut().filter(|r| orphans.contains(&r.path)) {
                 r.state = DeviceState::Member;
                 r.message = Some("PV label left after the VG was removed: pvremove pending".into());
             }
+            before.clone_from(&rows);
             out.rows = Some(rows.clone());
             out.unready = !look.built(t);
             if let Some(e) = look.foreign(t) {
@@ -440,7 +466,7 @@ impl Reconciler {
             } else {
                 Vec::new()
             };
-            let step = match plan::release(t, look.vg.as_ref(), &lvs, &orphans, &rows, &members) {
+            let step = match plan::release(t, look.vg.as_ref(), &lvs, &orphans, &rows) {
                 Ok(Release::Done) => {
                     out.released = Some((
                         condition::TRUE,

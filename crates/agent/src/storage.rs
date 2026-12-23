@@ -386,6 +386,10 @@ pub async fn devices_file_missing(exec: &dyn Exec) -> Result<Option<String>, Cmd
         Some("1") => {}
         Some(_) => return Ok(None),
         None => {
+            let out = run_any(exec, &cmd::version(), LVM_REPORT_TIMEOUT).await?;
+            if cmd::parse_version(&out.stdout).is_some_and(|v| v < cmd::DEVICES_FILE_VERSION) {
+                return Ok(None);
+            }
             return Err(CmdError::new(
                 "lvmconfig",
                 "devices/use_devicesfile unreadable",
@@ -907,6 +911,23 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_lvm_without_devices_files_may_not_know_the_setting() {
+        for (version, known) in [("2.03.11(2)", false), ("2.03.12(2)", true), ("?", true)] {
+            let x = Arc::new(ScriptedExec::new());
+            x.expect(
+                lvm::cmd::host_setting("devices/use_devicesfile"),
+                fail("  Configuration node devices/use_devicesfile not found\n"),
+            )
+            .expect(
+                lvm::cmd::version(),
+                ok(&format!("  LVM version:     {version}\n")),
+            );
+            let got = devices_file_missing(x.as_ref()).await;
+            assert_eq!(got.is_err(), known, "{version}: {got:?}");
+        }
     }
 
     #[tokio::test]
