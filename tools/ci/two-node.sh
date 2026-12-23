@@ -5,12 +5,13 @@
 # built from a blank disk, one on a VG made by hand, then smoke checks of
 # what one host cannot show. Each wait is bounded; on failure the cluster
 # state, the r-drbd logs and every node's journal land in $WORKDIR/logs.
+# AWAIT_IMAGE=1: the archive comes from this run's image job, after the boot.
 # Usage: two-node.sh DISK_DIR IMAGE_ARCHIVE
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 DISK=$(realpath "$1")
-image=$(realpath "$2")
+image=$(realpath -m "$2")
 WORKDIR=$(realpath -m "${WORKDIR:-$(mktemp -d)}")
 NODES=${NODES:-2}
 mkdir -p "$WORKDIR"
@@ -86,6 +87,11 @@ vm_ssh_up $VMS
 vm_join $VMS
 vm_kubeconfig "$WORKDIR/kubeconfig"
 k get crd volumesnapshots.snapshot.storage.k8s.io >/dev/null || die "no VolumeSnapshot CRD on the cluster"
+
+if [ -n "${AWAIT_IMAGE:-}" ]; then
+    log "waiting for the image job"
+    "$here/await-image.sh" "$(dirname "$image")" r-drbd-image
+fi
 
 log "loading the PR image on every node"
 for n in $VMS; do
@@ -179,7 +185,11 @@ phase_is() { [ "$(phase "$1")" = "$2" ]; }
 write_pattern() { px "$1" 'dd if=/dev/urandom of=/data/pattern bs=1M count=64 conv=fsync status=none && sha256sum /data/pattern'; }
 read_pattern() { px "$1" 'sha256sum /data/pattern'; }
 size_gib() { px "$1" 'df -B1G --output=size /data | tail -1 | tr -d " "'; }
-grew() { [ "$(size_gib "$1")" -ge "$2" ]; }
+# kubelet grows a mounted file system on the pod's next sync, up to 90 s
+# away; a changed annotation is one.
+grew() {
+    kn annotate --overwrite pod "$1" "r-drbd-ci/sync=$(date +%s)" && [ "$(size_gib "$1")" -ge "$2" ]
+}
 
 # --- Local volumes -----------------------------------------------------------
 local_volume() { # local_volume N: provision, mount, write, snapshot, restore, expand, delete
@@ -200,13 +210,11 @@ local_volume() { # local_volume N: provision, mount, write, snapshot, restore, e
     gone pvc "local$n"
     log "ok: local volume on node$n"
 }
-log "local volume on node1 and node2, at once"
+log "local volume on node1 and node2, beside the replicated checks"
 local_volume 1 &
 l1=$!
 local_volume 2 &
 l2=$!
-wait "$l1" || die "local volume on node1"
-wait "$l2" || die "local volume on node2"
 
 # --- Replicated volume -------------------------------------------------------
 log "replicas 2: write on node1, read on node2"
@@ -278,6 +286,9 @@ agents_replaced() { # every agent pod new and Ready
     [ "$(grep -c ' True$' <<< "$now")" = "$NODES" ] && [ "$(wc -l <<< "$now")" = "$NODES" ] &&
         ! grep -qxF -f <(cut -d' ' -f1 <<< "$old_agents") <(cut -d' ' -f1 <<< "$now")
 }
+
+wait "$l1" || die "local volume on node1"
+wait "$l2" || die "local volume on node2"
 
 log "agent restart during IO"
 pod rep-io node1 rep "$WRITER"

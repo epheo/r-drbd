@@ -169,11 +169,12 @@ vm_green() { # vm_green N: waits for greenboot, fails on red
 
 koc() { vm 1 oc --kubeconfig "$KCFG" "$@"; }
 
-_settled() { # every pod of the single-node first boot Running
-    local n=$1
-    vm "$n" sh -c "k='oc --kubeconfig $KCFG'; \$k get pods -A --no-headers | grep -q . &&
-        ! \$k get pods -A --no-headers | grep -vE 'Running|Completed' | grep -q ."
+# The first boot would start a single node that _node_config wipes. It
+# waits for the import of the embedded images, which the nodes do need.
+_no_first_start() {
+    vm "$1" sh -c 'systemctl stop greenboot-healthcheck; systemctl stop microshift; true'
 }
+_imported() { [ "$(vm "$1" systemctl show -P ActiveState import-embedded-images)" = active ]; }
 
 _node_config() { # VM N becomes nodeN on its bridge address, state wiped
     local n=$1 ip
@@ -187,10 +188,24 @@ _node_config() { # VM N becomes nodeN on its bridge address, state wiped
 
 _node_ready() { koc get node "node$1" --no-headers | grep -q ' Ready'; }
 
+_join_worker() {
+    local n=$1 join=$WORKDIR/join-kubeconfig$1
+    _node_config "$n"
+    vm "$n" microshift-profile worker
+    vm "$n" systemctl enable microshift
+    vm 1 microshift worker-join-kubeconfig --address "$(vm_ip 1)" --duration 30m > "$join"
+    vm_put "$n" "$join" /root/join-kubeconfig
+    vm "$n" microshift add-node --worker --kubeconfig /root/join-kubeconfig
+    vm "$n" rm -f /root/join-kubeconfig
+    rm -f "$join"
+    retry 900 "node$n Ready" _node_ready "$n"
+}
+
 vm_join() { # vm_join N...: VM 1 the controller, the others workers
     local n hosts=""
+    for n in "$@"; do _no_first_start "$n"; done
     for n in "$@"; do
-        retry 900 "vm$n first boot settled" _settled "$n"
+        retry 900 "vm$n images imported" _imported "$n"
         hosts="$hosts$(vm_ip "$n") node$n\n"
     done
     # The apiserver reaches kubelets by node name.
@@ -198,19 +213,13 @@ vm_join() { # vm_join N...: VM 1 the controller, the others workers
     _node_config 1
     vm 1 systemctl enable --now microshift
     retry 600 "node1 Ready" _node_ready 1
+    local joins=""
     for n in "$@"; do
         [ "$n" = 1 ] && continue
-        _node_config "$n"
-        vm "$n" microshift-profile worker
-        vm "$n" systemctl enable microshift
-        vm 1 microshift worker-join-kubeconfig --address "$(vm_ip 1)" --duration 30m \
-            > "$WORKDIR/join-kubeconfig"
-        vm_put "$n" "$WORKDIR/join-kubeconfig" /root/join-kubeconfig
-        vm "$n" microshift add-node --worker --kubeconfig /root/join-kubeconfig
-        vm "$n" rm -f /root/join-kubeconfig
-        retry 900 "node$n Ready" _node_ready "$n"
+        _join_worker "$n" &
+        joins="$joins $!"
     done
-    rm -f "$WORKDIR/join-kubeconfig"
+    for n in $joins; do wait "$n" || die "a worker did not join"; done
 }
 
 # The admin kubeconfig for node1's bridge address: the localhost one
