@@ -338,6 +338,27 @@ async fn a_new_label_rereads_lvm() {
         summary(&p.status),
         ["vde /dev/vde NotEmpty - PV without a VG"]
     );
+    // vgcreate by hand: the label stays, its VG is new.
+    let again = |x: &ScriptedExec| {
+        x.expect(wipefs_argv("/dev/vde"), ok(WIPEFS_PV));
+        let mut dirty = Dirty::default();
+        dirty.add(Wake::Disk("vde".into()));
+        dirty
+    };
+    let dirty = again(&x);
+    x.expect(lvm::cmd::pvs_all(), pvs_out(&[("/dev/vde", "data")]))
+        .expect(lvm::cmd::vgs_all(), vgs_out(&[("data", "")]));
+    let p = s.pass(dirty).await;
+    x.assert_done();
+    let named = summary(&p.status);
+    assert!(named[0].contains("data"), "{named:?}");
+    // A failed report keeps the view and is asked for again.
+    let dirty = again(&x);
+    x.expect(lvm::cmd::pvs_all(), code(5, "", "lock busy"));
+    let p = s.pass(dirty).await;
+    x.assert_done();
+    assert_eq!(summary(&p.status), named);
+    assert!(p.lvm_failed);
 }
 
 /// A Pool deleted with its VG kept changes no disk: only the Pool list
@@ -427,6 +448,7 @@ async fn without_lvm_reports_a_pv_reads_by_its_signature_and_is_never_opened() {
         summary(&p.status),
         ["vdb /dev/vdb NotEmpty - signatures: LVM2_member at 0x218"]
     );
+    assert!(!p.lvm_failed, "no lvm2 here: asking again changes nothing");
     assert!(d.opened.lock().unwrap().is_empty());
 }
 
@@ -669,6 +691,7 @@ impl Source for CountingSource {
             status: status(rows, &BTreeSet::new(), self.watch),
             unchecked: BTreeSet::new(),
             unsettled: BTreeSet::new(),
+            lvm_failed: false,
         }
     }
 

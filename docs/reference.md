@@ -184,7 +184,7 @@ Volume `PeerUnreachable`:
 
 Snapshot `Ready`: True with reason `Ready`; False with the phase as reason (`Pending`, `Suspending`, `Taking`, ..., `Failed`, `Deleting`, `Discovering`) and `lastError` as message; `DiscoveryIncomplete` once a discovery waited 10 minutes for a node, named in the message; Lost with `SnapshotLost` (no copy found) or `TagsDisagree` (the copies' tags differ).
 
-Pool `Available`: `ThinPoolReady`, `ThinPoolUnavailable`, `ZeroingDisabled`, `InvalidName`, `LvmUnsupported` (host LVM older than 2.03.03); devices mode also `DeviceNotEmpty`, `DeviceBusy`, `DeviceMissing`, `NotADisk`, `VolumeGroupNotOwned`, `Building` (a build step failed, named in the message; a failed growth step keeps the Pool Available and puts the error in the message).
+Pool `Available`: `ThinPoolReady`, `ThinPoolUnavailable`, `ThinPoolShared`, `ZeroingDisabled`, `InvalidName`, `LvmUnsupported` (host LVM older than 2.03.03); devices mode also `DeviceNotEmpty`, `DeviceBusy`, `DeviceMissing`, `NotADisk`, `VolumeGroupNotOwned`, `Building` (a build step failed, named in the message; a failed growth step keeps the Pool Available and puts the error in the message).
 
 Pool `Released`: `Removed` (True: thin pool, VG and PV labels removed), `RemoveBlocked` (False: something else is in the VG, the VG is not the Pool's, or it misses a PV; nothing removed), `RemoveFailed` (False: an LVM command failed, retried on the next pass).
 

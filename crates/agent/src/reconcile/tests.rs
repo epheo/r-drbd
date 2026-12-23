@@ -1804,6 +1804,55 @@ async fn pool_without_zeroing_gets_it() {
 }
 
 #[tokio::test]
+async fn an_empty_inactive_thin_pool_is_activated() {
+    let down = pool_row()
+        .replace(r#""lv_active_locally":"1""#, r#""lv_active_locally":"0""#)
+        .replace(r#""data_percent":"10.00""#, r#""data_percent":"""#);
+    let x = Arc::new(ScriptedExec::new());
+    x.expect(
+        lvm::cmd::lvs(VG),
+        ok(&json("lv", std::slice::from_ref(&down))),
+    )
+    .expect(lvm::cmd::activate(VG, THIN), ok(""));
+    expect_lvs(&x, &[]);
+    expect_vgs(&x);
+    let w = run(&x, vec![], vec![]).await;
+    assert_eq!(w[0].body()["status"]["conditions"][0]["status"], "True");
+
+    // With an LV in it, someone may be repairing it.
+    let x = Arc::new(ScriptedExec::new());
+    let rows = [down, foreign_row("pvc-9", THIN)];
+    x.expect(lvm::cmd::lvs(VG), ok(&json("lv", &rows)));
+    expect_vgs(&x);
+    Reconciler::new(NODE, x.clone())
+        .pass(&[pool()], &[], &[])
+        .await;
+    assert!(
+        !x.seen.lock().unwrap().iter().any(|a| a[0] == "lvchange"),
+        "activated"
+    );
+}
+
+#[test]
+fn a_thin_pool_belongs_to_its_oldest_pool() {
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+    let at = |name: &str, thin: &str, s: i64| {
+        let mut p = Arc::unwrap_or_clone(pool_in(name, VG, thin));
+        p.metadata.creation_timestamp =
+            Some(Time(k8s_openapi::jiff::Timestamp::from_second(s).unwrap()));
+        p
+    };
+    let (a, b, c) = (at("a", THIN, 9), at("b", THIN, 5), at("c", "other", 1));
+    let all = [&a, &b, &c];
+    assert_eq!(shares_with(&a, &all).as_deref(), Some("b"));
+    assert_eq!(shares_with(&b, &all), None);
+    assert_eq!(shares_with(&c, &all), None, "another thin pool of the VG");
+    // Created in the same second.
+    let twin = at("aa", THIN, 5);
+    assert_eq!(shares_with(&b, &[&twin, &b]).as_deref(), Some("aa"));
+}
+
+#[tokio::test]
 async fn pool_zeroing_failure_is_unavailable() {
     let x = Arc::new(ScriptedExec::new());
     let lvs_out = json("lv", &[pool_row_zero(false)]);

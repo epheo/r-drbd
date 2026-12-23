@@ -77,6 +77,8 @@ pub struct Round<'a> {
     pub acks: &'a [SnapshotAck],
     /// Listed nodes whose agent is not fresh.
     pub stale: &'a [String],
+    /// Pools of the diskful replicas whose thin pool metadata is nearly full.
+    pub full_pools: &'a [String],
     /// Another Snapshot of the volume whose round runs.
     pub other_round: Option<&'a str>,
     /// Rounds failed in a row on the volume and the wait after the last,
@@ -170,6 +172,15 @@ pub fn start_blocker(r: &Round<'_>) -> Option<String> {
         return Some(format!(
             "{count} failed round(s) in a row: the next waits {} s",
             wait.as_secs()
+        ));
+    }
+    // Every write after a snapshot takes metadata, and a pool that runs out
+    // stops every volume in it.
+    if !r.full_pools.is_empty() {
+        return Some(format!(
+            "thin pool metadata over {} percent used in {}: extend it or delete snapshots",
+            model::METADATA_FULL_PERCENT,
+            r.full_pools.join(", ")
         ));
     }
     if !r.replicated {
@@ -1104,6 +1115,17 @@ async fn step(
         .as_deref()
         .and_then(|n| ctx.stores.snapshot(n))
         .and_then(|o| crate::volume::lost_freeze_left(&o, Timestamp::now()));
+    let full_pools: Vec<String> = a
+        .replicas
+        .iter()
+        .filter(|r| r.role == Role::Diskful)
+        .filter_map(|r| ctx.stores.pool(r.pool.as_deref()?))
+        .filter(|p| {
+            let used = p.status.as_ref().and_then(|s| s.metadata_used_percent);
+            used.is_some_and(|u| u > model::METADATA_FULL_PERCENT)
+        })
+        .map(|p| format!("Pool {}", p.name_any()))
+        .collect();
     let round = Round {
         phase,
         replicated: v.spec.replicas >= 2,
@@ -1111,6 +1133,7 @@ async fn step(
         assignment: a,
         acks,
         stale: &stale,
+        full_pools: &full_pools,
         other_round: other.as_deref(),
         backoff: backoff.map(|(count, wait, _)| (count, wait)),
         phase_for,
@@ -1462,6 +1485,7 @@ mod tests {
         assignment: Assignment,
         acks: Vec<SnapshotAck>,
         stale: Vec<String>,
+        full_pools: Vec<String>,
         other: Option<&'static str>,
         backoff: Option<(u32, Duration)>,
         phase_for: Duration,
@@ -1476,6 +1500,7 @@ mod tests {
                 assignment: assignment(&[]),
                 acks: acks.to_vec(),
                 stale: vec![],
+                full_pools: vec![],
                 other: None,
                 backoff: None,
                 phase_for: Duration::ZERO,
@@ -1497,6 +1522,7 @@ mod tests {
                 assignment: &self.assignment,
                 acks: &self.acks,
                 stale: &self.stale,
+                full_pools: &self.full_pools,
                 other_round: self.other,
                 backoff: self.backoff,
                 phase_for: Some(self.phase_for),
@@ -1595,6 +1621,9 @@ mod tests {
                 "resize",
             ),
         ];
+        let mut local = Case::local(P::Pending, &[]);
+        local.full_pools = vec!["Pool p1".into()];
+        assert!(matches!(local.next(), Step::Hold(why) if why.contains("used in Pool p1")));
         let two_primaries: Edit = |c| {
             c.status().replicas[0].in_use = true;
             c.status().replicas[1].in_use = true;

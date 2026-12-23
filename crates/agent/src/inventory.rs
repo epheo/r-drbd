@@ -128,13 +128,14 @@ impl Dirty {
     }
 }
 
-/// One pass: the status, the disks it had no time for, and the disks
-/// udevd had not settled.
+/// One pass: the status, the disks it had no time for, the disks udevd had
+/// not settled, and whether LVM's reports failed where they worked before.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pass {
     pub status: NodeDisksStatus,
     pub unchecked: BTreeSet<String>,
     pub unsettled: BTreeSet<String>,
+    pub lvm_failed: bool,
 }
 
 /// The status of `disks`, at most [`MAX_ROWS`] of them, saying what is
@@ -321,8 +322,9 @@ pub async fn run_loop(
             if *stop.borrow() {
                 return;
             }
-            if !p.unchecked.is_empty() {
+            if !p.unchecked.is_empty() || p.lvm_failed {
                 dirty.again.extend(p.unchecked);
+                dirty.lvm |= p.lvm_failed;
                 scan_at = Some(Instant::now() + RETRY_FIRST);
             }
             if !p.unsettled.is_empty() {

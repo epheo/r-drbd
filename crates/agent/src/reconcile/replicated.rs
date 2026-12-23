@@ -559,6 +559,13 @@ impl Reconciler {
     }
 
     async fn down(&self, name: &str, r: &Resource) -> Result<(), String> {
+        // DRBD refuses an open device, but only after the demote it tries,
+        // and without quorum that waits for the frozen IO.
+        if r.is_primary() {
+            return Err(format!(
+                "{name} is in use on this node: stop what uses it first"
+            ));
+        }
         if r.suspended_by_user() {
             tracing::info!(volume = name, "resuming IO before down");
             self.drbd_cmd(&argv::resume_io(name), DRBD_TIMEOUT).await?;

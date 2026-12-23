@@ -20,8 +20,8 @@ pub mod volume;
 pub use condition::Condition;
 pub use nodedisks::{DiskStatus, DiskWatch, NodeDisks, NodeDisksSpec, NodeDisksStatus};
 pub use pool::{
-    DEFAULT_OVERCOMMIT_PERCENT, DEFAULT_RESERVE_PERCENT, DeviceState, DeviceStatus, Pool, PoolSpec,
-    PoolStatus, ReclaimPolicy,
+    DEFAULT_OVERCOMMIT_PERCENT, DEFAULT_RESERVE_PERCENT, DeviceState, DeviceStatus,
+    METADATA_FULL_PERCENT, Pool, PoolSpec, PoolStatus, ReclaimPolicy,
 };
 pub use snapshot::{Snapshot, SnapshotAck, SnapshotPhase, SnapshotSpec, SnapshotStatus};
 pub use volume::{

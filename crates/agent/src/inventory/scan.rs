@@ -196,6 +196,7 @@ pub struct Scanner {
     cache: BTreeMap<String, Entry>,
     lvm: Lvm,
     lvm_warned: bool,
+    lvm_read: bool,
     cut_warned: bool,
     max: Duration,
 }
@@ -221,6 +222,7 @@ impl Scanner {
             cache: BTreeMap::new(),
             lvm: Lvm::default(),
             lvm_warned: false,
+            lvm_read: false,
             cut_warned: false,
             max: SCAN_MAX,
         }
@@ -248,14 +250,17 @@ impl Scanner {
         self
     }
 
-    async fn read_lvm(&mut self) {
+    /// False when the reports failed and are worth asking for again.
+    async fn read_lvm(&mut self) -> bool {
         let lvm = crate::storage::Lvm::new(self.exec.clone());
         let reports =
             async { Ok::<_, crate::exec::CmdError>((lvm.pvs_all().await?, lvm.vgs_all().await?)) };
         match reports.await {
             Ok((pvs, vgs)) => {
                 self.lvm_warned = false;
+                self.lvm_read = true;
                 self.lvm = Lvm::new(&pvs, &vgs, &self.node, &(self.pools)());
+                true
             }
             Err(e) => {
                 if self.lvm_warned {
@@ -264,7 +269,8 @@ impl Scanner {
                     tracing::warn!(error = %e, "disk inventory without LVM reports: PVs read by their signature");
                     self.lvm_warned = true;
                 }
-                self.lvm = Lvm::default();
+                // The last view stays. A host that never gave one has no lvm2.
+                !self.lvm_read
             }
         }
     }
@@ -358,8 +364,8 @@ impl Scanner {
             let sigs = self.wipefs(&node).await;
             if let Some(e) = self.cache.get_mut(name) {
                 e.sigs = Some(sigs);
-                // A label appeared or went.
-                stale |= has_lvm_signature(e) != self.lvm.pvs.contains_key(&node);
+                // A label that came, went, or stays while its VG changed.
+                stale |= has_lvm_signature(e) || self.lvm.pvs.contains_key(&node);
             }
         }
         for name in &unchecked {
@@ -417,8 +423,9 @@ impl Source for Scanner {
         let links = self.disks.by_id();
         let deep = self.refresh(&names, &dirty).await;
         let (unchecked, stale) = self.read_signatures(&deep).await;
+        let mut lvm_failed = false;
         if (dirty.all || dirty.lvm || stale) && !self.stopping() {
-            self.read_lvm().await;
+            lvm_failed = !self.read_lvm().await;
         }
         let mut rows = Vec::new();
         for name in &names {
@@ -448,6 +455,7 @@ impl Source for Scanner {
             status: s,
             unchecked,
             unsettled,
+            lvm_failed,
         }
     }
 
