@@ -40,7 +40,7 @@ async fn ready_snapshot(client: &Client) -> Snapshot {
 }
 
 fn holders(s: &Snapshot) -> Vec<(String, String)> {
-    controller::volume::snapshot_holders(s)
+    controller::snapshot::snapshot_holders(s)
 }
 
 fn api(client: &Client) -> Api<Snapshot> {

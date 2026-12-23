@@ -948,7 +948,7 @@ async fn expand_refused_mid_round() {
     support::eventually(Duration::from_secs(10), || async {
         stores
             .snapshot("s1")
-            .filter(|s| controller::volume::round_running(s))
+            .filter(|s| controller::snapshot::round_running(s))
     })
     .await;
     let err = svc

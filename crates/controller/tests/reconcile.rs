@@ -787,7 +787,7 @@ async fn two_snapshots_of_one_volume_never_overlap() {
         let running: Vec<String> = all
             .items
             .iter()
-            .filter(|s| controller::volume::round_running(s))
+            .filter(|s| controller::snapshot::round_running(s))
             .map(kube::ResourceExt::name_any)
             .collect();
         assert!(running.len() <= 1, "rounds overlap: {running:?}");

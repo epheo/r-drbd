@@ -19,9 +19,16 @@ use model::{Assignment, Role, Snapshot, SnapshotAck, SnapshotPhase, Volume, Volu
 use serde_json::json;
 use tracing::{debug, info, warn};
 
+use crate::conditions::{Cond, build_conditions};
 use crate::store::Stores;
-use crate::volume::{Cond, build_conditions};
 use crate::{Ctx, Memory, apply_status_at, has_finalizer, set_finalizer, valid_name};
+
+mod state;
+
+pub(crate) use state::snapshot_in_progress;
+pub use state::{
+    lost_freeze_left, round_running, round_running_at, snapshot_holders, taken_before_tags,
+};
 
 /// How long a Pending Snapshot waits for a Volume missing from the store.
 pub const VOLUME_GRACE: Duration = crate::RESYNC;
@@ -1110,11 +1117,11 @@ async fn step(
         let left = (f.at + wait).saturating_duration_since(Instant::now());
         (!left.is_zero()).then_some((f.count, wait, left))
     });
-    let other = crate::volume::snapshot_in_progress(ctx.stores, &s.spec.volume);
+    let other = snapshot_in_progress(ctx.stores, &s.spec.volume);
     let other_left = other
         .as_deref()
         .and_then(|n| ctx.stores.snapshot(n))
-        .and_then(|o| crate::volume::lost_freeze_left(&o, Timestamp::now()));
+        .and_then(|o| lost_freeze_left(&o, Timestamp::now()));
     let full_pools: Vec<String> = a
         .replicas
         .iter()
@@ -1206,7 +1213,7 @@ async fn live_round(api: &Api<Snapshot>, s: &Snapshot) -> Result<Option<String>,
         .items
         .iter()
         .filter(|x| x.metadata.uid != s.metadata.uid && x.spec.volume == s.spec.volume)
-        .find(|x| crate::volume::round_running(x))
+        .find(|x| round_running(x))
         .map(ResourceExt::name_any))
 }
 
