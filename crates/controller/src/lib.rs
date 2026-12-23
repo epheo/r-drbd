@@ -224,6 +224,10 @@ fn watch_config(mut config: kube::Config) -> kube::Config {
 fn request_config(mut config: kube::Config) -> kube::Config {
     config.connect_timeout = Some(CONNECT_TIMEOUT);
     config.read_timeout = Some(READ_TIMEOUT);
+    // kube retries a 429, 503 or 504 for minutes, which stalls the serial
+    // pass, and turns a write that landed under a 504 into a conflict,
+    // which `Outcome` reads as never landed.
+    config.default_retry = false;
     config
 }
 
@@ -910,6 +914,7 @@ mod tests {
         let request = request_config(base.clone());
         assert_eq!(request.connect_timeout, Some(CONNECT_TIMEOUT));
         assert_eq!(request.read_timeout, Some(READ_TIMEOUT));
+        assert!(!request.default_retry, "the timeouts bound one attempt");
         let watch = watch_config(base);
         assert_eq!(watch.connect_timeout, Some(CONNECT_TIMEOUT));
         assert_eq!(watch.read_timeout, Some(WATCH_READ_TIMEOUT));
