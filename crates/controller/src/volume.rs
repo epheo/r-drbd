@@ -49,9 +49,8 @@ pub mod reason {
     pub const SPLIT_BRAIN: &str = "SplitBrain";
     pub const NO_SPLIT_BRAIN: &str = "NoSplitBrain";
     pub const INVALID_SURVIVOR: &str = "InvalidSurvivor";
-    pub const RESOLVE_WITHOUT_SPLIT_BRAIN: &str = "ResolveWithoutSplitBrain";
     /// Event reason once spec.resolve is cleared.
-    pub const SPLIT_BRAIN_RESOLVED: &str = "SplitBrainResolved";
+    pub const RESOLVE_CLEARED: &str = "ResolveCleared";
     /// Event reasons of spec.evict.
     pub const EVICTED: &str = "Evicted";
     pub const EVICTION_BLOCKED: &str = "EvictionBlocked";
@@ -688,64 +687,6 @@ pub fn aggregate_nodes(
     }
 }
 
-/// spec.resolve is done: no split brain left, every diskful replica saw
-/// the resolve generation, the survivor is UpToDate and every other one is
-/// Connected to it and UpToDate or resyncing.
-pub fn resolve_done(
-    assignment: &Assignment,
-    status: Option<&VolumeStatus>,
-    survivor: &str,
-    generation: i64,
-    summary: &Summary,
-    reachable: &dyn Fn(&str) -> bool,
-) -> bool {
-    if summary.split_brain.status != FALSE {
-        return false;
-    }
-    let entries: HashMap<&str, &model::ReplicaStatus> =
-        status.map_or_default(|s| s.replicas.iter().map(|e| (e.node.as_str(), e)).collect());
-    assignment
-        .replicas
-        .iter()
-        .filter(|r| r.role == Role::Diskful)
-        .all(|r| {
-            let Some(e) = entries.get(r.node.as_str()) else {
-                return false;
-            };
-            if !reachable(&r.node) || !e.present || e.observed_generation.unwrap_or(0) < generation
-            {
-                return false;
-            }
-            let up = eq(e.disk_state.as_ref(), "UpToDate");
-            if r.node == survivor {
-                return up;
-            }
-            let syncing = eq(e.disk_state.as_ref(), "Inconsistent") && e.sync_percent.is_some();
-            eq(e.peers.get(survivor), "Connected") && (up || syncing)
-        })
-}
-
-/// What to do with a valid spec.resolve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResolveAction {
-    /// Split brain or resync in progress: the agents work, keep the field.
-    Wait,
-    /// Resynced: clear spec.resolve.
-    Clear,
-    /// No split brain seen under this resolve: the agents refuse to act
-    /// and the user must remove it.
-    WithoutSplitBrain,
-}
-
-/// `seen_split` is whether SplitBrain was True while this resolve was set.
-pub fn resolve_action(split_brain: bool, seen_split: bool, done: bool) -> ResolveAction {
-    match (split_brain, seen_split, done) {
-        (true, _, _) | (false, true, false) => ResolveAction::Wait,
-        (false, true, true) => ResolveAction::Clear,
-        (false, false, _) => ResolveAction::WithoutSplitBrain,
-    }
-}
-
 /// Diskless entries converged to the attachments: a diskless entry whose
 /// node is no longer attached goes; then an attached node without a
 /// replica gets one (alloc::next_node_id, so never an id this write
@@ -1260,11 +1201,7 @@ async fn reconcile(
         memory.latch(v, summary.split_pairs.clone());
         evict_step(ctx, memory, placing, api, v, &a, &mut summary).await;
         remove_orphans(health, api, v, &a).await;
-        if v.spec.resolve.is_some() {
-            resolve_step(ctx, memory, api, v, &a, &mut summary, health).await;
-        } else if let Some(uid) = &v.metadata.uid {
-            memory.resolving.remove(uid);
-        }
+        resolve_step(ctx, api, v, &a, &mut summary).await;
         peer_event(ctx, memory, v, &summary.peer_unreachable).await;
         let attach = attach_report(ctx, memory, v, &attach_errors).await;
         let mut conds = summary.conds().to_vec();
@@ -1505,7 +1442,7 @@ async fn evict_step(
         assignment: a,
         entries,
         initialized,
-        split_brain: summary.split_brain.status == TRUE,
+        split_pairs: &summary.split_pairs,
         ready: summary.phase == VolumePhase::Ready,
         snapshot_in_progress: snapshot.as_deref(),
         fresh: &fresh,
@@ -1734,66 +1671,37 @@ async fn remove_orphans(health: &Health, api: &Api<Volume>, v: &Volume, a: &Assi
     }
 }
 
-/// spec.resolve: an unknown survivor only turns Ready False; otherwise the
-/// agents do the work and the field is cleared once resynced.
+/// The agents do the work. With no pair split the field goes: DRBD settled
+/// the sync direction in the handshake, and one left behind would discard
+/// data in the next split without anyone choosing.
 async fn resolve_step(
     ctx: &Ctx<'_>,
-    memory: &mut Memory,
     api: &Api<Volume>,
     v: &Volume,
     a: &Assignment,
     summary: &mut Summary,
-    health: &Health,
 ) {
     let Some(survivor) = v.spec.resolve.as_ref().map(|r| r.survivor.as_str()) else {
         return;
     };
-    let diskful: Vec<&str> = a
-        .replicas
-        .iter()
-        .filter(|r| r.role == Role::Diskful)
-        .map(|r| r.node.as_str())
-        .collect();
-    if !diskful.contains(&survivor) {
-        summary.not_ready(Cond::new(
-            FALSE,
-            reason::INVALID_SURVIVOR,
-            format!(
-                "survivor {survivor} is not a diskful replica ({})",
-                diskful.join(", ")
-            ),
-        ));
+    if !summary.split_pairs.is_empty() {
+        let diskful: Vec<&str> = a
+            .replicas
+            .iter()
+            .filter(|r| r.role == Role::Diskful)
+            .map(|r| r.node.as_str())
+            .collect();
+        if !diskful.contains(&survivor) {
+            summary.not_ready(Cond::new(
+                FALSE,
+                reason::INVALID_SURVIVOR,
+                format!(
+                    "survivor {survivor} is not a diskful replica ({})",
+                    diskful.join(", ")
+                ),
+            ));
+        }
         return;
-    }
-    let generation = v.metadata.generation.unwrap_or(0);
-    let reachable = |n: &str| !health.unreachable.contains(n);
-    let split = summary.split_brain.status == TRUE;
-    let uid = v.metadata.uid.clone().unwrap_or_default();
-    if split {
-        memory.resolving.insert(uid.clone());
-    }
-    let done = resolve_done(
-        a,
-        v.status.as_ref(),
-        survivor,
-        generation,
-        summary,
-        &reachable,
-    );
-    match resolve_action(split, memory.resolving.contains(&uid), done) {
-        ResolveAction::Wait => return,
-        ResolveAction::WithoutSplitBrain => {
-            // Ready keeps its status: the volume itself is fine.
-            summary.ready = Cond::new(
-                summary.ready.status,
-                reason::RESOLVE_WITHOUT_SPLIT_BRAIN,
-                "spec.resolve is set but there is no split brain; agents ignore it; remove spec.resolve",
-            );
-            return;
-        }
-        ResolveAction::Clear => {
-            memory.resolving.remove(&uid);
-        }
     }
     let name = v.name_any();
     let patch = json!({
@@ -1805,12 +1713,15 @@ async fn resolve_step(
         .await
     {
         Ok(_) => {
-            info!(volume = name, survivor, "split brain resolved");
+            info!(
+                volume = name,
+                survivor, "no split brain: spec.resolve cleared"
+            );
             crate::event(
                 ctx.client,
                 v,
-                reason::SPLIT_BRAIN_RESOLVED,
-                &format!("resynced from {survivor}"),
+                reason::RESOLVE_CLEARED,
+                &format!("no split brain left; spec.resolve.survivor was {survivor}"),
             )
             .await;
         }
@@ -3086,45 +2997,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_lifecycle() {
-        let two = two_with_tb();
-        let reach = |_: &str| true;
-        let split = |r: &mut Vec<ReplicaStatus>| {
-            r[0].peers.insert("n2".into(), "StandAlone".into());
-            r[1].peers.insert("n1".into(), "StandAlone".into());
-        };
-        let check = |r: Vec<ReplicaStatus>, generation: i64| {
-            let st = status(VolumePhase::Degraded, r);
-            let s = aggregate(G, &two, Some(&st), &|_| true);
-            resolve_done(&two, Some(&st), "n1", generation, &s, &reach)
-        };
-        let with_gen = |mut r: Vec<ReplicaStatus>, g: i64| {
-            for e in &mut r {
-                e.observed_generation = Some(g);
-            }
-            r
-        };
-        let mut r = with_gen(healthy(), 2);
-        split(&mut r);
-        assert!(!check(r, 2), "still split");
-        // Agents have not seen the resolve generation yet.
-        assert!(!check(with_gen(healthy(), 1), 2));
-        // n2 discarded its data and resyncs from n1.
-        let mut r = with_gen(healthy(), 2);
-        r[1].disk_state = Some("Inconsistent".into());
-        assert!(!check(r.clone(), 2), "no sync progress reported");
-        r[1].sync_percent = Some(12);
-        assert!(check(r.clone(), 2));
-        r[1].peers.insert("n1".into(), "Connecting".into());
-        assert!(!check(r, 2), "not connected to the survivor");
-        assert!(check(with_gen(healthy(), 2), 2));
-        // The survivor itself must be UpToDate.
-        let mut r = with_gen(healthy(), 2);
-        r[0].disk_state = Some("Outdated".into());
-        assert!(!check(r, 2));
-    }
-
-    #[test]
     fn attachments_converge() {
         let mut two = two_with_tb();
         for (i, r) in two.replicas.iter_mut().enumerate() {
@@ -3862,18 +3734,6 @@ mod tests {
         );
         assert_eq!(carry_initialized(None, None, Some(t(20))), Some(t(20)));
         assert_eq!(carry_initialized(None, None, None), None);
-    }
-
-    #[test]
-    fn resolve_actions() {
-        use ResolveAction as A;
-        assert_eq!(resolve_action(true, false, false), A::Wait);
-        assert_eq!(resolve_action(true, true, true), A::Wait);
-        assert_eq!(resolve_action(false, true, false), A::Wait, "resyncing");
-        assert_eq!(resolve_action(false, true, true), A::Clear);
-        // Set on a volume that never split: shown, never cleared on its own.
-        assert_eq!(resolve_action(false, false, true), A::WithoutSplitBrain);
-        assert_eq!(resolve_action(false, false, false), A::WithoutSplitBrain);
     }
 
     #[test]

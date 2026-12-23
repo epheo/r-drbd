@@ -21,8 +21,7 @@ One leader, one reflector per kind, one reconcile loop that walks every object i
 - A halted node's entry stays as last written: it may still read UpToDate, inUse true, peers Connected.
 - Cross-check `status.replicas` against the Degraded condition: reason NodeUnreachable names those nodes as "unknown (agent unreachable)"; treat their entries as unknown.
 - Controller-derived fields already leave unreachable nodes out: `primary`, `usableBytes`, QuorumLost, SplitBrain and resolve completion.
-- `spec.resolve` set while SplitBrain is False: Ready reason ResolveWithoutSplitBrain (Ready status unchanged); the agents ignore it, remove it.
-- After a controller restart mid-resolve the Ready reason may show ResolveWithoutSplitBrain; the user then removes `spec.resolve`.
+- `spec.resolve` is cleared on any pass with no split pair, a restarted controller's first included.
 - A restored Volume has no `status.fileSystem` until its agent writes it (the adopt path gives the XFS a new UUID); `Snapshot.status.fileSystem` is informational.
 
 ## Dependencies

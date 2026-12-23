@@ -455,7 +455,8 @@ async fn split_brain_quorum_and_resolve() {
         "n1"
     );
 
-    // n2 discarded its data and resyncs from n1: the resolve is done.
+    // n2 discarded its data and resyncs from n1. Nothing is split any more,
+    // so the resolve goes, whatever n3's agent does.
     let g = v.metadata.generation;
     a1.report("rep", healthy("n1", &["n2"], g)).await;
     let mut s2 = healthy("n2", &["n1"], g);
@@ -473,7 +474,7 @@ async fn split_brain_quorum_and_resolve() {
             .items
             .iter()
             .any(|e| {
-                e.reason.as_deref() == Some("SplitBrainResolved")
+                e.reason.as_deref() == Some("ResolveCleared")
                     && e.involved_object.name.as_deref() == Some("rep")
             })
             .then_some(())
@@ -485,34 +486,12 @@ async fn split_brain_quorum_and_resolve() {
     .await;
     assert_eq!(phase_of(&v), VolumePhase::Degraded);
 
-    // A resolve without a split brain is shown, not acted on or cleared.
+    // One set on a healthy volume would discard data in the next split.
     let g = v.metadata.generation;
     a2.report("rep", healthy("n2", &["n1"], g)).await;
     volume_where(&client, "rep", |v| phase_of(v) == VolumePhase::Ready).await;
     patch_spec(&client, "rep", json!({ "resolve": { "survivor": "n2" } })).await;
-    let v = volume_where(&client, "rep", |v| {
-        ready_reason(v).as_deref() == Some("ResolveWithoutSplitBrain")
-    })
-    .await;
-    assert!(
-        cond(&v, "Ready")
-            .unwrap()
-            .message
-            .contains("remove spec.resolve")
-    );
-    let g = v.metadata.generation;
-    a1.report("rep", healthy("n1", &["n2"], g)).await;
-    a2.report("rep", healthy("n2", &["n1"], g)).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(
-        get_volume(&client, "rep")
-            .await
-            .unwrap()
-            .spec
-            .resolve
-            .is_some()
-    );
-    patch_spec(&client, "rep", json!({ "resolve": null })).await;
+    volume_where(&client, "rep", |v| v.spec.resolve.is_none()).await;
     volume_where(&client, "rep", |v| {
         ready_reason(v).as_deref() == Some("AllReplicasUpToDate")
     })
@@ -1433,6 +1412,56 @@ fn addresses_of(v: &Volume) -> BTreeMap<&str, &str> {
             .filter_map(|r| Some((r.node.as_str(), r.address.as_deref()?)))
             .collect()
     })
+}
+
+/// Only the chosen side of a split takes writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_volume_attaches_to_its_survivor_only() {
+    let assets = require_envtest!();
+    let (_env, client, cfg, _ctl) = setup(&assets).await;
+    cluster(&client).await;
+    let [a1, a2] = ["n1", "n2"].map(|n| FakeAgent::new(&client, n));
+    create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
+    let v = volume_where(&client, "rep", |v| v.spec.assignment.is_some()).await;
+    // Ahead of every later edit: the agents count as having applied them.
+    let g = v.metadata.generation.map(|g| g + 10);
+    for (agent, node, peer) in [(&a1, "n1", "n2"), (&a2, "n2", "n1")] {
+        let mut e = healthy(node, &[], g);
+        e.peers.insert(peer.into(), "StandAlone".into());
+        agent.report("rep", e).await;
+    }
+    volume_where(&client, "rep", |v| cond_is(v, types::SPLIT_BRAIN, "True")).await;
+
+    let (stores, watchers) = controller::store::start(
+        client.clone(),
+        support::NAMESPACE,
+        controller::store::LEASE_STALE,
+    );
+    let _watchers = tokio::spawn(watchers);
+    stores.wait_ready().await.unwrap();
+    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let publish = async |node: &str| {
+        svc.controller_publish_volume(Request::new(ControllerPublishVolumeRequest {
+            volume_id: "rep".into(),
+            node_id: node.into(),
+            volume_capability: Some(mount()),
+            ..ControllerPublishVolumeRequest::default()
+        }))
+        .await
+    };
+    let e = publish("n1").await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        e.message(),
+        "volume rep: split brain between n1 and n2; set spec.resolve.survivor"
+    );
+    patch_spec(&client, "rep", json!({ "resolve": { "survivor": "n1" } })).await;
+    let e = publish("n2").await.unwrap_err();
+    assert_eq!(
+        e.message(),
+        "volume rep: split brain being resolved toward n1"
+    );
+    publish("n1").await.expect("the survivor");
 }
 
 /// The peers of a dead node still need its address in their DRBD

@@ -112,7 +112,7 @@ The controller then:
 
 It refuses any move while:
 
-- A split brain is pending or being resolved.
+- A split brain is pending, unless the evicted node is a side of it that lost: `spec.resolve.survivor` names the other side, or the evicted node's Node object is deleted.
 - A snapshot is suspending or taking.
 - The evicted node is attached, or its replica is in use as last reported, unless its Node object is deleted: a stale agent alone does not prove the workload stopped.
 
@@ -157,13 +157,17 @@ Pick the node whose data wins, then:
 
     kubectl patch volume pvc-<uuid> --type merge -p '{"spec":{"resolve":{"survivor":"node1"}}}'
 
-The controller discards the data on every other diskful replica, resyncs them from the survivor, clears `spec.resolve` and emits `SplitBrainResolved`.
+The controller discards the data on every other diskful replica, resyncs them from the survivor, clears `spec.resolve` once they are connected and emits `ResolveCleared`.
 Writes on the losing replicas since the split are lost.
+Until then only the survivor can attach the volume: a publish on any other node fails, naming the split.
+
+If a losing node is dead for good, evict it as well: the split ends when its replica leaves the volume.
 
 Errors:
 
 - `InvalidSurvivor`: the survivor holds no diskful replica.
-- `ResolveWithoutSplitBrain`: there is no split brain; nothing is discarded; remove `spec.resolve`.
+
+A `spec.resolve` set while nothing is split is cleared at once and discards nothing.
 
 ## Replicas never connect: `PeerUnreachable`
 

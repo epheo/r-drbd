@@ -18,7 +18,7 @@ pub struct Input<'a> {
     pub entries: &'a [ReplicaStatus],
     /// status.initializedAt is set.
     pub initialized: bool,
-    pub split_brain: bool,
+    pub split_pairs: &'a BTreeSet<crate::volume::Pair>,
     /// Phase Ready: every replica up, UpToDate and connected.
     pub ready: bool,
     /// A Snapshot of this volume in Suspending or Taking: a node that
@@ -125,11 +125,8 @@ pub fn candidates(
 /// neither initializedAt nor a survivor matters for it, but a fresh node
 /// still serving a workload does.
 fn common_precondition(i: &Input<'_>, node: &str) -> Option<String> {
-    if i.spec.resolve.is_some() {
-        return Some("spec.resolve is pending".into());
-    }
-    if i.split_brain {
-        return Some("split brain".into());
+    if let Some(why) = split_precondition(i, node) {
+        return Some(why);
     }
     if let Some(snap) = i.snapshot_in_progress {
         return Some(format!("snapshot {snap} in progress"));
@@ -151,6 +148,25 @@ fn common_precondition(i: &Input<'_>, node: &str) -> Option<String> {
         return Some(format!("in use on {node}{hint}"));
     }
     None
+}
+
+/// Dropping a side of a split discards its data, which may be the newest:
+/// only once someone chose the other side, by `spec.resolve` or by deleting
+/// the Node of a dead one. With that side dead this is the only way out,
+/// since the split ends only when both sides connect or one leaves.
+fn split_precondition(i: &Input<'_>, node: &str) -> Option<String> {
+    let (a, b) = i.split_pairs.first()?;
+    if let Some((a, b)) = i.split_pairs.iter().find(|(a, b)| a != node && b != node) {
+        return Some(format!("split brain between {a} and {b}"));
+    }
+    match i.spec.resolve.as_ref().map(|r| r.survivor.as_str()) {
+        Some(s) if s == node => Some(format!("{node} is the survivor of spec.resolve")),
+        Some(_) => None,
+        None if !(i.node_exists)(node) => None,
+        None => Some(format!(
+            "split brain between {a} and {b}; set spec.resolve.survivor first"
+        )),
+    }
 }
 
 /// What a diskful move needs on top, as the blocking reason.
@@ -204,7 +220,7 @@ pub fn lacks_tiebreaker(a: &Assignment) -> bool {
 /// The tiebreaker no node was free for at placement or at an evict. Only
 /// on a Ready volume: a new peer never meets a resync or a lost quorum.
 fn missing_tiebreaker(i: &Input<'_>) -> Step {
-    if !i.ready || i.split_brain || i.spec.resolve.is_some() || i.snapshot_in_progress.is_some() {
+    if !i.ready || !i.split_pairs.is_empty() || i.snapshot_in_progress.is_some() {
         return Step::Idle;
     }
     let live: Vec<String> = i

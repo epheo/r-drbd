@@ -85,7 +85,7 @@ struct Case {
     a: Assignment,
     entries: Vec<ReplicaStatus>,
     initialized: bool,
-    split_brain: bool,
+    split: Vec<(&'static str, &'static str)>,
     healthy: bool,
     cordoned: Vec<&'static str>,
     snapshot: Option<&'static str>,
@@ -106,7 +106,7 @@ impl Case {
             entries: vec![up("n1", true), up("n2", false), tb("n3")],
             a,
             initialized: true,
-            split_brain: false,
+            split: Vec::new(),
             healthy: true,
             cordoned: Vec::new(),
             snapshot: None,
@@ -141,13 +141,18 @@ impl Case {
                 ..v.clone()
             })
             .collect();
+        let pairs = self
+            .split
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect();
         decide(&Input {
             name: "vol",
             spec: &self.spec,
             assignment: &self.a,
             entries: &self.entries,
             initialized: self.initialized,
-            split_brain: self.split_brain,
+            split_pairs: &pairs,
             ready: self.healthy,
             snapshot_in_progress: self.snapshot,
             fresh: &fresh,
@@ -283,14 +288,6 @@ fn blocked_reasons() {
         message(&c.decide()),
         "eviction of n2 blocked: snapshot snap-1 in progress"
     );
-    let mut c = base();
-    c.spec.resolve = Some(Resolve {
-        survivor: "n1".into(),
-    });
-    assert!(message(&c.decide()).contains("spec.resolve"));
-    let mut c = base();
-    c.split_brain = true;
-    assert!(message(&c.decide()).contains("split brain"));
     // The other diskful replica is stale, or not UpToDate.
     let mut c = base();
     c.stale = vec!["n1"];
@@ -526,17 +523,47 @@ fn tiebreaker_moves_or_goes() {
     c.entries[2].in_use = true;
     assert_eq!(message(&c.decide()), "eviction of n3 blocked: in use on n3");
     c.entries[2].in_use = false;
-    // Resolve, split brain and a snapshot round still block.
-    c.split_brain = true;
-    assert!(message(&c.decide()).contains("split brain"));
-    c.split_brain = false;
+    // A split of the others and a snapshot round still block.
+    c.split = vec![("n1", "n2")];
+    assert_eq!(
+        message(&c.decide()),
+        "eviction of n3 blocked: split brain between n1 and n2"
+    );
+    c.split.clear();
     c.snapshot = Some("s");
     assert!(message(&c.decide()).contains("snapshot s in progress"));
-    c.snapshot = None;
-    c.spec.resolve = Some(Resolve {
-        survivor: "n1".into(),
-    });
-    assert!(message(&c.decide()).contains("spec.resolve"));
+}
+
+/// Evicting a side of a split discards its data.
+#[test]
+fn a_split_side_leaves_only_once_the_other_is_chosen() {
+    let resolve = |n: &str| Some(Resolve { survivor: n.into() });
+    let mut c = Case::new(&["n2"]);
+    c.split = vec![("n1", "n2")];
+    assert_eq!(
+        message(&c.decide()),
+        "eviction of n2 blocked: split brain between n1 and n2; set spec.resolve.survivor first"
+    );
+    c.spec.resolve = resolve("n2");
+    assert_eq!(
+        message(&c.decide()),
+        "eviction of n2 blocked: n2 is the survivor of spec.resolve"
+    );
+    c.spec.resolve = resolve("n1");
+    assert!(matches!(c.decide(), Step::Move { .. }));
+    // Its agent dead with it.
+    c.stale = vec!["n2"];
+    assert!(matches!(c.decide(), Step::Move { .. }));
+    // A deleted Node says the same without a resolve.
+    c.spec.resolve = None;
+    c.gone = vec!["n2"];
+    assert!(matches!(c.decide(), Step::Move { .. }));
+    // A pair without n2 stays split after the move.
+    c.split = vec![("n1", "n2"), ("n1", "n4")];
+    assert_eq!(
+        message(&c.decide()),
+        "eviction of n2 blocked: split brain between n1 and n4"
+    );
 }
 
 #[test]
@@ -596,14 +623,9 @@ fn a_missing_tiebreaker_is_added() {
 #[test]
 fn a_missing_tiebreaker_waits() {
     type Change = fn(&mut Case);
-    let cases: [(&str, Change); 5] = [
+    let cases: [(&str, Change); 4] = [
         ("not Ready", |c| c.healthy = false),
-        ("split brain", |c| c.split_brain = true),
-        ("resolve pending", |c| {
-            c.spec.resolve = Some(Resolve {
-                survivor: "n1".into(),
-            });
-        }),
+        ("split brain", |c| c.split = vec![("n1", "n2")]),
         ("snapshot round", |c| c.snapshot = Some("s1")),
         ("no free node", |c| {
             c.ready.truncate(4);
