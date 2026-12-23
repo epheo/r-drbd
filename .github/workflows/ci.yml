@@ -407,12 +407,27 @@ jobs:
           REPO: ghcr.io/${{ github.repository_owner }}/r-drbd
         run: |
           skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
-          tags="sha-${GITHUB_SHA::7}"
-          case $GITHUB_REF in
-            refs/heads/main) tags="$tags latest" ;;
-            refs/tags/*) tags="$tags $GITHUB_REF_NAME" ;;
-          esac
+          sha="docker://$REPO:sha-${GITHUB_SHA::7}"
+          # Nodes hold the first build of a sha tag for good, and a rebuild
+          # has another digest: a rerun or a release never replaces it.
           # --all: the index as built, attestation included, digest unchanged.
-          for tag in $tags; do
-            skopeo copy --all "oci-archive:$RUNNER_TEMP/in/r-drbd.tar" "docker://$REPO:$tag"
-          done
+          if found=$(skopeo inspect --raw "$sha" 2>&1); then
+            echo "$sha is published already"
+          elif grep -q "manifest unknown" <<< "$found"; then
+            skopeo copy --all "oci-archive:$RUNNER_TEMP/in/r-drbd.tar" "$sha"
+          else
+            echo "$found"
+            exit 1
+          fi
+          case $GITHUB_REF in
+            refs/tags/*) skopeo copy --all "$sha" "docker://$REPO:$GITHUB_REF_NAME" ;;
+            refs/heads/main)
+              # The run of an older merge can end last.
+              head=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
+              if [ "$head" = "$GITHUB_SHA" ]; then
+                skopeo copy --all "$sha" "docker://$REPO:latest"
+              else
+                echo "main is at $head: latest is left to its run"
+              fi
+              ;;
+          esac

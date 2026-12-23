@@ -402,6 +402,12 @@ devices_vg_gone() { ! vm 1 vgs ci-devices; }
 retry 300 "node1 VG ci-devices removed" devices_vg_gone
 vm 2 lvs ci-vg/thin >/dev/null || die "node2: the hand-made thin pool is gone"
 
+log "no call was refused by RBAC"
+for p in $(k -n "$SYS" get pod -o name); do
+    denied=$(k -n "$SYS" logs "$p" --all-containers | grep -iF 'forbidden' | head -5 || true)
+    [ -z "$denied" ] || die "$p: $denied"
+done
+
 vm_same_boot 1
 vm_same_boot 2
 [ "$NODES" = 3 ] && vm_same_boot 3

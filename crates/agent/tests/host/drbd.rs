@@ -21,7 +21,7 @@ use model::{
     SnapshotStatus, Volume, VolumeSource, VolumeSpec,
 };
 
-use super::{GIB, VG, clean, enabled, hostname, lv_names, lvm, sh};
+use super::{GIB, VG, assert_enabled, clean, hostname, lv_names, lvm, sh};
 
 const RES_DIR: &str = "/var/lib/r-drbd";
 const SECRET: &str = "dGVzdHNlY3JldHRlc3RzZWNyZXR0ZXN0c2VjcmV0MTI=";
@@ -413,9 +413,7 @@ const C: Spec = Spec {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_fresh_volume_starts_without_sync() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     let mut g = group(&h, GIB, &[A, B], &[], None);
@@ -491,9 +489,7 @@ async fn drbd_fresh_volume_starts_without_sync() {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_tiebreaker_converged() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     let mut g = group(&h, GIB, &[A, B, C], &[(0, 1), (2, 1)], None);
@@ -547,9 +543,7 @@ const E: Spec = Spec {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_late_peer_full_syncs() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     let size = 256 * MIB;
@@ -591,9 +585,7 @@ async fn drbd_late_peer_full_syncs() {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_no_start_without_quorum() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     let mut g = group(&h, 64 * MIB, &[A, B], &[(0, 1)], None);
@@ -615,9 +607,7 @@ async fn drbd_no_start_without_quorum() {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_restore_syncs_from_one_copy() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let h = start().await;
     restore_case(&h, 1, None).await;
 }
@@ -629,9 +619,7 @@ async fn drbd_restore_syncs_from_one_copy() {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_restore_of_proven_copies_uses_every_copy() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let h = start().await;
     restore_case(&h, 1, Some(8 * MIB)).await;
     restore_case(&h, 2, Some(64 * MIB)).await;
@@ -808,9 +796,7 @@ async fn restore_case(h: &Host, factor: u64, max_received: Option<u64>) {
 #[ignore = "needs root, DRBD 9 and the test VG"]
 #[allow(clippy::too_many_lines)]
 async fn drbd_snapshot_rounds_under_a_writer() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     let size = 256 * MIB;
@@ -945,9 +931,7 @@ async fn drbd_snapshot_rounds_under_a_writer() {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_metadata_sizing() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     for net in [
@@ -989,9 +973,7 @@ async fn drbd_metadata_sizing() {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_replicated_lifecycle() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     let pools = [pool(&h.node).await];
@@ -1111,9 +1093,7 @@ async fn drbd_replicated_lifecycle() {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_lost_lv_is_rebuilt_and_synced() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     let size = 256 * MIB;
@@ -1168,9 +1148,7 @@ const D: Spec = Spec {
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_attachment_then_promoted() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     let size = 256 * MIB;
@@ -1361,9 +1339,7 @@ async fn probe(from: &str, to: &str) -> (model::ProbeResult, Option<String>) {
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_blocked_port_is_reported() {
     use model::ProbeResult;
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let fw = Firewall::block();
     assert_eq!(
@@ -1470,9 +1446,7 @@ async fn drbd_blocked_port_is_reported() {
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_snapshot_digests() {
     use agent::digest::{Hasher, LvHasher};
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     drbd_clean(EVERY).await;
     let h = start().await;
     let mut g = group(&h, 256 * MIB, &[A, B], &[], None);
