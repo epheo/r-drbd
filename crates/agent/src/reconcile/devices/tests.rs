@@ -112,15 +112,17 @@ fn thin_pools(pool: Option<(u64, u64)>) -> Result<crate::Output, String> {
     let rows: Vec<String> = pool
         .into_iter()
         .map(|(data, meta)| {
-            format!(
-                r#"{{"lv_name":"{THIN}", "segtype":"thin-pool", "lv_size":"{data}", "lv_metadata_size":"{meta}", "chunk_size":"65536"}}"#
+            crate::storage::fixtures::pool_row().replace(
+                &format!(r#""lv_size":"{}""#, crate::storage::fixtures::POOL_BYTES),
+                &format!(r#""lv_size":"{data}", "lv_metadata_size":"{meta}""#),
             )
         })
         .collect();
     ok(&json("lv", &rows))
 }
 
-/// The steady probe of a ready pool: lvs then vgs of the VG.
+/// The probe of a Pool whose look failed: a look that reads the VG leaves
+/// only vgs to it.
 fn probe(x: &ScriptedExec) {
     crate::storage::fixtures::expect_lvs(x, &[]);
     crate::storage::fixtures::expect_vgs(x);
@@ -168,7 +170,7 @@ async fn blank_disks_build_vg_then_thin_pool() {
         .expect(lvm::cmd::vgcreate(VG, TAG, &[A.into(), B.into()]), ok(""));
     // Look 2: the tagged VG, members need no wipefs.
     x.expect(lvm::cmd::vgs_all(), vgs(&[(free, free, TAG)]))
-        .expect(lvm::cmd::thin_pools(VG), thin_pools(None))
+        .expect(lvm::cmd::lvs(VG), thin_pools(None))
         .expect(
             lvm::cmd::pvs_all(),
             pvs(&[("/dev/vdd", VG), ("/dev/vde", VG)]),
@@ -180,14 +182,14 @@ async fn blank_disks_build_vg_then_thin_pool() {
     // Look 3: ready, then the usual probe.
     x.expect(lvm::cmd::vgs_all(), vgs(&[(free, 0, TAG)]))
         .expect(
-            lvm::cmd::thin_pools(VG),
+            lvm::cmd::lvs(VG),
             thin_pools(Some((free - 144 * MIB, 72 * MIB))),
         )
         .expect(
             lvm::cmd::pvs_all(),
             pvs(&[("/dev/vdd", VG), ("/dev/vde", VG)]),
         );
-    probe(&x);
+    crate::storage::fixtures::expect_vgs(&x);
     let (w, mut r) = run(&x, disks(), pool(&[A, B])).await;
     assert!(r.take_disks_changed(), "NodeDisks due after a build");
     assert!(!r.take_disks_changed());
@@ -245,7 +247,7 @@ async fn busy_and_missing_disks_block() {
 async fn foreign_vg_is_never_touched() {
     let x = Arc::new(ScriptedExec::new());
     x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 4 * GIB, "")]))
-        .expect(lvm::cmd::thin_pools(VG), thin_pools(None))
+        .expect(lvm::cmd::lvs(VG), thin_pools(None))
         .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]));
     let (w, _) = run(&x, disks(), pool(&[A])).await;
     let (st, reason, _) = available(&status(&w));
@@ -269,7 +271,7 @@ async fn growth_extends_then_grows_and_warns_once() {
     let data = 4 * GIB - 136 * MIB;
     // A member, a blank new disk, and one that cannot join.
     x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 0, TAG)]))
-        .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((data, 68 * MIB))))
+        .expect(lvm::cmd::lvs(VG), thin_pools(Some((data, 68 * MIB))))
         .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]))
         .expect(wipefs_argv("/dev/vde"), ok(WIPEFS_BLANK))
         .expect(wipefs_argv("/dev/vdf"), ok(WIPEFS_XFS))
@@ -277,7 +279,7 @@ async fn growth_extends_then_grows_and_warns_once() {
         .expect(lvm::cmd::vgextend(VG, &[B.into()]), ok(""));
     let both = [("/dev/vdd", VG), ("/dev/vde", VG)];
     x.expect(lvm::cmd::vgs_all(), vgs(&[(8 * GIB, 4 * GIB, TAG)]))
-        .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((data, 68 * MIB))))
+        .expect(lvm::cmd::lvs(VG), thin_pools(Some((data, 68 * MIB))))
         .expect(lvm::cmd::pvs_all(), pvs(&both))
         .expect(wipefs_argv("/dev/vdf"), ok(WIPEFS_XFS))
         .expect(lvm::cmd::extend_pool_metadata(VG, THIN, 72 * MIB), ok(""));
@@ -285,18 +287,18 @@ async fn growth_extends_then_grows_and_warns_once() {
         lvm::cmd::vgs_all(),
         vgs(&[(8 * GIB, 4 * GIB - 8 * MIB, TAG)]),
     )
-    .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((data, 72 * MIB))))
+    .expect(lvm::cmd::lvs(VG), thin_pools(Some((data, 72 * MIB))))
     .expect(lvm::cmd::pvs_all(), pvs(&both))
     .expect(wipefs_argv("/dev/vdf"), ok(WIPEFS_XFS))
     .expect(lvm::cmd::extend_pool_data(VG, THIN), ok(""));
     x.expect(lvm::cmd::vgs_all(), vgs(&[(8 * GIB, 0, TAG)]))
         .expect(
-            lvm::cmd::thin_pools(VG),
+            lvm::cmd::lvs(VG),
             thin_pools(Some((8 * GIB - 144 * MIB, 72 * MIB))),
         )
         .expect(lvm::cmd::pvs_all(), pvs(&both))
         .expect(wipefs_argv("/dev/vdf"), ok(WIPEFS_XFS));
-    probe(&x);
+    crate::storage::fixtures::expect_vgs(&x);
     let p = pool(&[A, B, C]);
     let mut r = Reconciler::new(NODE, x.clone()).with_disks(d);
     let w = r.pass(&[Arc::new(p.clone())], &[], &[]).await;
@@ -319,12 +321,12 @@ async fn growth_extends_then_grows_and_warns_once() {
     // Next pass, same state: no second Event.
     x.expect(lvm::cmd::vgs_all(), vgs(&[(8 * GIB, 0, TAG)]))
         .expect(
-            lvm::cmd::thin_pools(VG),
+            lvm::cmd::lvs(VG),
             thin_pools(Some((8 * GIB - 144 * MIB, 72 * MIB))),
         )
         .expect(lvm::cmd::pvs_all(), pvs(&both))
         .expect(wipefs_argv("/dev/vdf"), ok(WIPEFS_XFS));
-    probe(&x);
+    crate::storage::fixtures::expect_vgs(&x);
     let w = r.pass(&[Arc::new(p)], &[], &[]).await;
     x.assert_done();
     assert!(!w.iter().any(|w| matches!(w, StatusWrite::Event { .. })));
@@ -397,27 +399,20 @@ fn released(s: &serde_json::Value) -> Option<(String, String, String)> {
 #[tokio::test]
 async fn delete_removes_pool_vg_and_labels() {
     let x = Arc::new(ScriptedExec::new());
-    let look = |x: &ScriptedExec, vg: bool, pv_vg: &str| {
-        if vg {
-            x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 0, TAG)]))
-                .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((GIB, 68 * MIB))));
-        } else {
-            x.expect(lvm::cmd::vgs_all(), vgs(&[]));
-        }
-        x.expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", pv_vg)]));
+    let look = |x: &ScriptedExec, lvs: &[String]| {
+        x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 0, TAG)]))
+            .expect(lvm::cmd::lvs(VG), ok(&json("lv", lvs)))
+            .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]));
     };
-    let pool_lv = |active: St| ok(&json("lv", &[pool_row(active)]));
-    look(&x, true, VG);
-    x.expect(lvm::cmd::lvs(VG), pool_lv(St::Active))
-        .expect(lvm::cmd::deactivate(VG, THIN), ok(""));
-    look(&x, true, VG);
-    x.expect(lvm::cmd::lvs(VG), pool_lv(St::Inactive))
-        .expect(lvm::cmd::remove_inactive(VG, THIN), ok(""));
-    look(&x, true, VG);
-    x.expect(lvm::cmd::lvs(VG), ok(&json("lv", &[])))
-        .expect(lvm::cmd::vgremove(VG), ok(""));
+    look(&x, &[pool_row(St::Active)]);
+    x.expect(lvm::cmd::deactivate(VG, THIN), ok(""));
+    look(&x, &[pool_row(St::Inactive)]);
+    x.expect(lvm::cmd::remove_inactive(VG, THIN), ok(""));
+    look(&x, &[]);
+    x.expect(lvm::cmd::vgremove(VG), ok(""));
     // The orphan PV is cleared because the status had it as a member.
-    look(&x, false, "");
+    x.expect(lvm::cmd::vgs_all(), vgs(&[]))
+        .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", "")]));
     x.expect(wipefs_argv("/dev/vdd"), ok(WIPEFS_BLANK))
         .expect(lvm::cmd::pvremove(&[A.into()]), ok(""));
     x.expect(lvm::cmd::vgs_all(), vgs(&[]))
@@ -452,15 +447,14 @@ fn pool_row(st: St) -> String {
 async fn delete_with_another_lv_removes_nothing() {
     let x = Arc::new(ScriptedExec::new());
     x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 0, TAG)]))
-        .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((GIB, 68 * MIB))))
-        .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]))
         .expect(
             lvm::cmd::lvs(VG),
             ok(&json(
                 "lv",
                 &[pool_row(St::Active), lv_row("keep", 1024, St::Active)],
             )),
-        );
+        )
+        .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]));
     // The pool is still there: the usual probe, on the lvs read above.
     crate::storage::fixtures::expect_vgs(&x);
     let p = deleting(pool(&[A]), ReclaimPolicy::Delete, &[A]);
@@ -516,9 +510,9 @@ async fn ready_pool_writes_nothing_when_unchanged() {
     let x = Arc::new(ScriptedExec::new());
     let ready = |x: &ScriptedExec| {
         x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 0, TAG)]))
-            .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((GIB, 68 * MIB))))
+            .expect(lvm::cmd::lvs(VG), thin_pools(Some((GIB, 68 * MIB))))
             .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]));
-        probe(x);
+        crate::storage::fixtures::expect_vgs(x);
     };
     ready(&x);
     let mut p = pool(&[A]);
@@ -586,7 +580,7 @@ async fn no_lv_in_a_vg_that_is_not_ours() {
     v.metadata.generation = Some(1);
     let x = Arc::new(ScriptedExec::new());
     x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 4 * GIB, "")]))
-        .expect(lvm::cmd::thin_pools(VG), thin_pools(None))
+        .expect(lvm::cmd::lvs(VG), thin_pools(None))
         .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]));
     let mut r = Reconciler::new(NODE, x.clone()).with_disks(disks());
     let w = r.pass(&[Arc::new(pool(&[A]))], &[Arc::new(v)], &[]).await;
@@ -609,7 +603,7 @@ async fn deleting_a_pool_on_a_foreign_vg_runs_reports_only() {
     for policy in [ReclaimPolicy::Delete, ReclaimPolicy::Retain] {
         let x = Arc::new(ScriptedExec::new());
         x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 4 * GIB, "")]))
-            .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((GIB, 68 * MIB))))
+            .expect(lvm::cmd::lvs(VG), thin_pools(Some((GIB, 68 * MIB))))
             .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]));
         let p = deleting(pool(&[A]), policy, &[A]);
         let (w, _) = run(&x, disks(), p).await;
@@ -663,7 +657,7 @@ async fn no_pv_on_the_host_builds_without_the_devices_file() {
         .expect_devices_file_missing()
         .expect(lvm::cmd::vgcreate(VG, TAG, &[A.into()]), ok(""));
     x.expect(lvm::cmd::vgs_all(), vgs(&[(free, free, TAG)]))
-        .expect(lvm::cmd::thin_pools(VG), thin_pools(None))
+        .expect(lvm::cmd::lvs(VG), thin_pools(None))
         .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]))
         .expect(
             lvm::cmd::create_thin_pool(VG, THIN, 64 << 10, 68 * MIB),
@@ -671,11 +665,11 @@ async fn no_pv_on_the_host_builds_without_the_devices_file() {
         );
     x.expect(lvm::cmd::vgs_all(), vgs(&[(free, 0, TAG)]))
         .expect(
-            lvm::cmd::thin_pools(VG),
+            lvm::cmd::lvs(VG),
             thin_pools(Some((free - 136 * MIB, 68 * MIB))),
         )
         .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]));
-    probe(&x);
+    crate::storage::fixtures::expect_vgs(&x);
     let (w, _) = run(&x, disks(), pool(&[A])).await;
     let s = status(&w);
     assert_eq!(available(&s).0, "True", "{s}");
@@ -729,9 +723,9 @@ async fn a_member_gone_from_sight_is_never_released() {
     let mut p = pool(&[A]);
     let x = Arc::new(ScriptedExec::new());
     x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 0, TAG)]))
-        .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((GIB, 68 * MIB))))
+        .expect(lvm::cmd::lvs(VG), thin_pools(Some((GIB, 68 * MIB))))
         .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]));
-    probe(&x);
+    crate::storage::fixtures::expect_vgs(&x);
     let (w, mut r) = run(&x, disks(), p.clone()).await;
     let s = status(&w);
     assert_eq!(s["devices"][0]["wasMember"], true, "{s}");
@@ -812,7 +806,7 @@ async fn failed_growth_keeps_the_pool_serving() {
     let x = Arc::new(ScriptedExec::new());
     let data = 4 * GIB - 136 * MIB;
     x.expect(lvm::cmd::vgs_all(), vgs(&[(4 * GIB, 0, TAG)]))
-        .expect(lvm::cmd::thin_pools(VG), thin_pools(Some((data, 68 * MIB))))
+        .expect(lvm::cmd::lvs(VG), thin_pools(Some((data, 68 * MIB))))
         .expect(lvm::cmd::pvs_all(), pvs(&[("/dev/vdd", VG)]))
         .expect(wipefs_argv("/dev/vde"), ok(WIPEFS_BLANK))
         .expect_devices_file()

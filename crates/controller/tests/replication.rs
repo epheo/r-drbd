@@ -21,30 +21,13 @@ use model::{ReplicaStatus, Role, SnapshotPhase, Volume, VolumePhase};
 use serde_json::json;
 
 use support::{
-    Env, FakeAgent, GIB, Running, create_snapshot, create_volume, get_volume, node, phase_of, pool,
-    ready_reason, snapshot_where, volume_spec, volume_where,
+    FakeAgent, GIB, create_snapshot, create_volume, events_of, get_volume, node, phase_of, pool,
+    ready_reason, setup, snapshot_where, volume_spec, volume_where,
 };
-
-async fn setup(assets: &std::path::Path) -> (Env, Client, controller::Config, Running) {
-    setup_with(assets, |_| {}).await
-}
 
 /// Agent Leases stale after this in the Lease tests; the heartbeat renews
 /// every second.
 const SHORT_STALE: Duration = Duration::from_secs(5);
-
-async fn setup_with(
-    assets: &std::path::Path,
-    tweak: impl FnOnce(&mut controller::Config),
-) -> (Env, Client, controller::Config, Running) {
-    support::init_tracing();
-    let env = Env::start(assets).await;
-    let client = env.client().await;
-    let mut cfg = support::config(&env, "ctl");
-    tweak(&mut cfg);
-    let running = support::spawn(env.clients().await, cfg.clone());
-    (env, client, cfg, running)
-}
 
 /// n1 and n2 hold pools, n3 has none (the tiebreaker), n4 is a client.
 async fn cluster(client: &Client) {
@@ -101,7 +84,7 @@ fn mount() -> VolumeCapability {
 #[allow(clippy::too_many_lines)]
 async fn publish_appends_diskless_and_unpublish_removes() {
     let assets = require_envtest!();
-    let (_env, client, cfg, _ctl) = setup(&assets).await;
+    let (_env, client, cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2", "n3", "n4"]
         .iter()
@@ -113,14 +96,7 @@ async fn publish_appends_diskless_and_unpublish_removes() {
     let minor = v.spec.assignment.as_ref().unwrap().minor.unwrap();
     let diskful_before: Vec<_> = v.spec.assignment.as_ref().unwrap().replicas.clone();
 
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
     let publish = |node: &str| ControllerPublishVolumeRequest {
         volume_id: "rep".into(),
         node_id: node.into(),
@@ -240,7 +216,7 @@ async fn publish_appends_diskless_and_unpublish_removes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_pin_places_one_of_the_replicas() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // Equal pools: without the pin n1 would come first.
     let mut spec = volume_spec(GIB, 2, "fast");
@@ -266,7 +242,7 @@ async fn node_pin_places_one_of_the_replicas() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_volumes_attach_to_one_node_in_one_pass() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2", "n3", "n4"]
         .iter()
@@ -296,7 +272,7 @@ async fn two_volumes_attach_to_one_node_in_one_pass() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_replicated_with_tiebreaker_node_gone() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2"]
         .iter()
@@ -322,7 +298,7 @@ async fn delete_replicated_with_tiebreaker_node_gone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assignment_converges_to_attachments() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2", "n3", "n4"]
         .iter()
@@ -368,7 +344,7 @@ fn healthy(node: &str, peers: &[&str], generation: Option<i64>) -> ReplicaStatus
 #[allow(clippy::too_many_lines)]
 async fn split_brain_quorum_and_resolve() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let [a1, a2, a3] = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
@@ -501,7 +477,7 @@ async fn split_brain_quorum_and_resolve() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_primary_entry_is_not_the_primary() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     let [a1, a2, a3] = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
@@ -557,7 +533,7 @@ async fn stale_primary_entry_is_not_the_primary() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_lease_marks_node_unreachable() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     let _agents: Vec<_> = ["n1", "n2", "n3"]
         .iter()
@@ -605,7 +581,7 @@ async fn stale_lease_marks_node_unreachable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn placement_skips_nodes_without_a_live_agent() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // Ready Nodes whose agent never renewed: neither a pool nor the
     // tiebreaker may land there.
@@ -628,7 +604,7 @@ async fn placement_skips_nodes_without_a_live_agent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deletion_with_gone_or_stale_nodes() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     let a1 = FakeAgent::new(&client, "n1");
     let a2 = FakeAgent::new(&client, "n2");
@@ -674,7 +650,7 @@ async fn deletion_with_gone_or_stale_nodes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replicated_restore_from_acks() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // No agent runs on n4: it is no tiebreaker candidate.
     support::delete_agent_lease(&client, "n4").await;
@@ -753,7 +729,7 @@ async fn replicated_restore_from_acks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_outlives_an_uninitialized_restore() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // No agent runs on n4: it is no tiebreaker candidate.
     support::delete_agent_lease(&client, "n4").await;
@@ -816,7 +792,7 @@ async fn snapshot_outlives_an_uninitialized_restore() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn larger_restore_is_ready_only_at_the_full_size() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     // No agent runs on n4: it is no tiebreaker candidate.
     support::delete_agent_lease(&client, "n4").await;
@@ -897,7 +873,7 @@ async fn larger_restore_is_ready_only_at_the_full_size() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initialized_at_is_set_once_and_kept() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let [a1, a2, a3] = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
@@ -990,7 +966,7 @@ async fn snap_in(client: &Client, name: &str, phase: SnapshotPhase) -> model::Sn
 async fn snapshot_suspend_bound_and_mid_round_attach() {
     let assets = require_envtest!();
     let (_env, client, _cfg, _ctl) =
-        setup_with(&assets, |c| c.suspend_timeout = Duration::from_secs(3)).await;
+        setup(&assets, |c| c.suspend_timeout = Duration::from_secs(3)).await;
     cluster(&client).await;
     let agents = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     ready_rep(&client, &agents).await;
@@ -1061,7 +1037,7 @@ async fn held_with(client: &Client, name: &str, needle: &str) -> model::Snapshot
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_round_holds_the_next_one() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| {
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| {
         c.suspend_timeout = Duration::from_secs(3);
         c.round_backoff = Duration::from_secs(3);
     })
@@ -1124,7 +1100,7 @@ async fn a_failed_round_holds_the_next_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_round_waits_for_every_agent() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     let agents = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     let a4 = FakeAgent::new(&client, "n4");
@@ -1169,24 +1145,11 @@ async fn snapshot_round_waits_for_every_agent() {
     snap_in(&client, "s1", SnapshotPhase::Ready).await;
 }
 
-async fn events_of(client: &Client, volume: &str, reason: &str) -> Vec<Event> {
-    Api::<Event>::namespaced(client.clone(), "default")
-        .list(&ListParams::default())
-        .await
-        .expect("list events")
-        .items
-        .into_iter()
-        .filter(|e| {
-            e.reason.as_deref() == Some(reason) && e.involved_object.name.as_deref() == Some(volume)
-        })
-        .collect()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)]
 async fn evict_stale_diskful_to_a_fourth_node() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup_with(&assets, |c| c.lease_stale = SHORT_STALE).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |c| c.lease_stale = SHORT_STALE).await;
     cluster(&client).await;
     pool(&client, "p4", "n4", "fast", 100 * GIB).await;
     let mut agents: BTreeMap<&str, _> = ["n1", "n2", "n3", "n4"]
@@ -1271,7 +1234,7 @@ async fn evict_stale_diskful_to_a_fourth_node() {
 #[allow(clippy::too_many_lines)]
 async fn evict_blocked_then_tiebreaker_takes_over() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     for n in ["n1", "n2", "n3"] {
         node(&client, n, true).await;
     }
@@ -1418,7 +1381,7 @@ fn addresses_of(v: &Volume) -> BTreeMap<&str, &str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_split_volume_attaches_to_its_survivor_only() {
     let assets = require_envtest!();
-    let (_env, client, cfg, _ctl) = setup(&assets).await;
+    let (_env, client, cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let [a1, a2] = ["n1", "n2"].map(|n| FakeAgent::new(&client, n));
     create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
@@ -1432,14 +1395,7 @@ async fn a_split_volume_attaches_to_its_survivor_only() {
     }
     volume_where(&client, "rep", |v| cond_is(v, types::SPLIT_BRAIN, "True")).await;
 
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
     let publish = async |node: &str| {
         svc.controller_publish_volume(Request::new(ControllerPublishVolumeRequest {
             volume_id: "rep".into(),
@@ -1469,7 +1425,7 @@ async fn a_split_volume_attaches_to_its_survivor_only() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replica_addresses_outlive_their_node() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     for (n, ip) in [("n1", "10.0.0.1"), ("n2", "10.0.0.2"), ("n3", "10.0.0.3")] {
         node(&client, n, true).await;
         set_address(&client, n, ip).await;
@@ -1511,7 +1467,7 @@ async fn blocked_event(client: &Client, message: &str) -> Event {
 #[allow(clippy::too_many_lines)]
 async fn evict_keeps_running_workloads() {
     let assets = require_envtest!();
-    let (_env, client, cfg, _ctl) = setup(&assets).await;
+    let (_env, client, cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     pool(&client, "p4", "n4", "fast", 100 * GIB).await;
     let _agents: Vec<_> = ["n1", "n2", "n3", "n4"]
@@ -1541,14 +1497,7 @@ async fn evict_keeps_running_workloads() {
 
     // A repeat publish of the attached n4 stays idempotent;
     // a node being evicted and not attached is refused before any edit.
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
     let publish = |node: &str| ControllerPublishVolumeRequest {
         volume_id: "rep".into(),
         node_id: node.into(),
@@ -1658,7 +1607,7 @@ async fn evict_keeps_running_workloads() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn evict_waits_for_the_snapshot_round() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     pool(&client, "p4", "n4", "fast", 100 * GIB).await;
     let agents = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
@@ -1728,7 +1677,7 @@ fn stuck(node: &str, peer: &str, result: model::ProbeResult) -> ReplicaStatus {
 async fn peer_unreachable_while_provisioning() {
     let assets = require_envtest!();
     let (_env, client, _cfg, _ctl) =
-        setup_with(&assets, |c| c.peer_clear_grace = Duration::from_secs(10)).await;
+        setup(&assets, |c| c.peer_clear_grace = Duration::from_secs(10)).await;
     cluster(&client).await;
     let [a1, a2, a3] = ["n1", "n2", "n3"].map(|n| FakeAgent::new(&client, n));
     create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
@@ -1830,7 +1779,7 @@ async fn peer_unreachable_while_provisioning() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_delete_skips_a_gone_holder() {
     let assets = require_envtest!();
-    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     cluster(&client).await;
     let auto: Vec<_> = ["n1", "n2", "n3"]
         .iter()

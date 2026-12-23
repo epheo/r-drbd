@@ -2,7 +2,7 @@
 //! Pure: the caller observes, asks for one step, runs it and observes
 //! again, so a crash between any two steps resumes from what is there.
 
-use lvm::report::{PoolLv, VgFull};
+use lvm::report::{Lv, VgFull};
 use model::{DeviceState, DeviceStatus};
 
 use crate::reconcile::{
@@ -110,7 +110,7 @@ pub struct Target<'a> {
 pub struct Seen<'a> {
     pub vg: Option<&'a VgFull>,
     /// The LV named like the thin pool, whatever its type.
-    pub thin: Option<&'a PoolLv>,
+    pub thin: Option<&'a Lv>,
     pub devices: &'a [DeviceStatus],
 }
 
@@ -286,7 +286,7 @@ pub fn covered_data(meta: u64, chunk: u64, extent: u64) -> u64 {
 }
 
 /// Why VG space stays out of a pool that has nothing left to do.
-pub fn unused(vg: &VgFull, pool: &PoolLv) -> Option<String> {
+pub fn unused(vg: &VgFull, pool: &Lv) -> Option<String> {
     (vg.free_bytes >= vg.extent_bytes.max(1)).then(|| {
         format!(
             "{} bytes of the volume group stay out of the thin pool: its metadata is at LVM's maximum, which covers {} bytes of data at chunk {} B",
@@ -475,10 +475,18 @@ mod tests {
         }
     }
 
-    fn pool(data: u64, meta: u64) -> PoolLv {
-        PoolLv {
+    fn pool(data: u64, meta: u64) -> Lv {
+        Lv {
             name: "thin".into(),
+            path: String::new(),
             thin_pool: true,
+            pool: None,
+            active: true,
+            open: true,
+            zeroing: true,
+            data_used: None,
+            metadata_used: None,
+            health: String::new(),
             size_bytes: data,
             metadata_bytes: meta,
             chunk_bytes: K64,
@@ -490,11 +498,7 @@ mod tests {
     const C: &str = "/dev/disk/by-id/c";
     const TAG: &[&str] = &["r-drbd.pool.p1"];
 
-    fn plan_of(
-        v: Option<&VgFull>,
-        p: Option<&PoolLv>,
-        d: &[DeviceStatus],
-    ) -> Result<Step, Blocked> {
+    fn plan_of(v: Option<&VgFull>, p: Option<&Lv>, d: &[DeviceStatus]) -> Result<Step, Blocked> {
         plan(
             &T,
             &Seen {

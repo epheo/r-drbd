@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use kube::ResourceExt;
-use lvm::report::{PoolLv, VgFull};
+use lvm::report::{Lv, VgFull};
 use model::condition;
 use model::{DeviceState, DeviceStatus, Pool, ReclaimPolicy};
 
@@ -55,7 +55,7 @@ impl Default for Outcome {
 /// One look at the host for one Pool.
 struct Look {
     vg: Option<VgFull>,
-    thin: Option<PoolLv>,
+    thin: Option<Lv>,
     /// Resolved device node to VG name, empty for an orphan PV.
     pvs: BTreeMap<PathBuf, String>,
     checked: Vec<Checked>,
@@ -170,8 +170,10 @@ fn look_failed(pool: &Pool, error: String) -> Outcome {
 }
 
 impl Reconciler {
+    /// Reads the VG afresh: every step is decided on what is there now.
     async fn look(
         &self,
+        reads: &mut Reads,
         paths: &[String],
         before: &[DeviceStatus],
         t: &Target<'_>,
@@ -185,13 +187,11 @@ impl Reconciler {
             .into_iter()
             .find(|v| v.name == vg_name);
         let thin = match &vg {
-            Some(_) => self
-                .lvm
-                .thin_pools(vg_name)
-                .await
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|l| l.name == thin),
+            Some(_) => {
+                reads.invalidate(vg_name);
+                let lvs = reads.lvs(&self.lvm, vg_name).await?;
+                lvs.into_iter().find(|l| l.name == thin)
+            }
             None => None,
         };
         let pvs = self
@@ -239,7 +239,7 @@ impl Reconciler {
         } else {
             // Retained: look only, never build what is going away.
             let _held = self.lock_disks().await;
-            match self.look(&paths, devices_of(pool), &t).await {
+            match self.look(reads, &paths, devices_of(pool), &t).await {
                 Ok(l) => Outcome {
                     rows: Some(l.rows()),
                     unready: !l.built(&t),
@@ -278,7 +278,7 @@ impl Reconciler {
             // exclusive open never meets our open or a vgcreate.
             let _held = self.lock_disks().await;
             // Checks right before every step, in the same pass.
-            let look = match self.look(paths, devices_of(pool), t).await {
+            let look = match self.look(reads, paths, devices_of(pool), t).await {
                 Ok(l) => l,
                 Err(e) => return look_failed(pool, e),
             };
@@ -421,7 +421,7 @@ impl Reconciler {
         let mut before = status.devices.clone();
         for _ in 0..MAX_STEPS {
             let _held = self.lock_disks().await;
-            let look = match self.look(paths, &before, t).await {
+            let look = match self.look(reads, paths, &before, t).await {
                 Ok(l) => l,
                 Err(e) => {
                     out.released = Some((condition::FALSE, REASON_REMOVE_FAILED, e));

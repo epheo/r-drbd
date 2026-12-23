@@ -536,7 +536,7 @@ impl Csi {
                 }
                 size = Some(size.unwrap_or(0).max(snap_size));
                 // Restores land where the snapshot lives.
-                let holders = crate::volume::snapshot_holders(&snap);
+                let holders = crate::snapshot::snapshot_holders(&snap);
                 for (_, pool) in &holders {
                     if let Some(p) = self.stores.pool(pool)
                         && p.spec.tier != params.tier
@@ -631,7 +631,7 @@ impl Csi {
             if let Some(e) = lost(id, &snap) {
                 return Err(e);
             }
-            match crate::volume::taken_before_tags(&snap) {
+            match crate::snapshot::taken_before_tags(&snap) {
                 Some(why) => Err(Status::failed_precondition(why)),
                 None => Ok(snap),
             }
@@ -1343,7 +1343,7 @@ impl Controller for Csi {
                 break;
             }
             // A grow moves DRBD metadata; under a take the copies would differ.
-            if let Some(snap) = crate::volume::snapshot_in_progress(&self.stores, &name) {
+            if let Some(snap) = crate::snapshot::snapshot_in_progress(&self.stores, &name) {
                 return Err(Status::aborted(format!(
                     "volume {name}: snapshot {snap} is in its round; retry"
                 )));

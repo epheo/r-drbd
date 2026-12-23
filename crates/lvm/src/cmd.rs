@@ -77,14 +77,13 @@ pub const FILTER_IGNORED_NOTICE: &str =
     "Please remove the lvm.conf filter, it is ignored with the devices file.";
 
 /// Fields of the LV report: what the reconciler and the pool probe read.
-pub const LV_FIELDS: &str = "lv_name,lv_path,lv_size,segtype,pool_lv,lv_active_locally,lv_device_open,zero,data_percent,chunk_size,metadata_percent,lv_health_status";
+pub const LV_FIELDS: &str = "lv_name,lv_path,lv_size,segtype,pool_lv,lv_active_locally,lv_device_open,zero,data_percent,chunk_size,metadata_percent,lv_health_status,lv_metadata_size";
 pub const TAG_FIELDS: &str = "lv_name,lv_tags,lv_time";
 pub const VG_FIELDS: &str = "vg_name,vg_extent_size";
 /// Every VG of the host, for a Pool built from devices.
 pub const VG_ALL_FIELDS: &str =
     "vg_name,vg_extent_size,vg_size,vg_free,vg_tags,vg_missing_pv_count";
 pub const PV_FIELDS: &str = "pv_name,vg_name";
-pub const THIN_POOL_FIELDS: &str = "lv_name,segtype,lv_size,lv_metadata_size,chunk_size";
 
 fn lvm<S: AsRef<str>>(program: &str, options: &[S], target: String) -> Vec<String> {
     lvm_n(program, options, &[target])
@@ -157,11 +156,6 @@ pub fn vgs_all() -> Vec<String> {
 /// Every PV the host's LVM sees, with its VG (empty for an orphan).
 pub fn pvs_all() -> Vec<String> {
     report_n("pvs", PV_FIELDS, None)
-}
-
-/// LVs of `vg` with the thin pool sizes.
-pub fn thin_pools(vg: &str) -> Vec<String> {
-    report("lvs", THIN_POOL_FIELDS, vg)
 }
 
 fn size(bytes: u64) -> String {
