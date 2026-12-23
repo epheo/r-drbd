@@ -14,6 +14,16 @@ fn ack(node: &str, phase: P, ok: bool) -> SnapshotAck {
     }
 }
 
+#[test]
+fn a_lost_phase_write_is_retried_while_io_is_frozen() {
+    let bound = Some(Duration::from_secs(120));
+    assert_eq!(after_write(true, P::Suspending, bound), bound);
+    assert_eq!(after_write(false, P::Suspending, bound), Some(FROZEN_RETRY));
+    assert_eq!(after_write(false, P::Taking, None), Some(FROZEN_RETRY));
+    // Nothing is frozen yet: the resync is soon enough.
+    assert_eq!(after_write(false, P::Pending, bound), bound);
+}
+
 fn replica(node: &str, role: Role) -> AssignedReplica {
     AssignedReplica {
         node: node.into(),
