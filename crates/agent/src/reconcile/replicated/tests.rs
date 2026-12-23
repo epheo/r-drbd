@@ -2449,6 +2449,91 @@ async fn resume_on_the_local_deadline_without_a_controller() {
     assert_eq!(times(&r.x, "suspend-io"), 1);
 }
 
+/// events2 ends mid round and does not come back.
+#[tokio::test(start_paused = true)]
+async fn a_lost_event_stream_never_outlasts_the_deadline() {
+    let mut r = Rig::new(&healthy(), up_host());
+    suspend_pass(&mut r).await;
+    *r.tracker.lock().unwrap() = Tracker::default();
+    let sus = round_ack(SnapshotPhase::Suspending, true);
+    let stuck = [acked(SnapshotPhase::Suspending, sus)];
+    tokio::time::advance(model::snapshot::RESUME_AFTER.saturating_sub(Duration::from_secs(1)))
+        .await;
+    reads_again(&r.x, &[]);
+    r.pass(&[volume(GIB)], &stuck).await;
+    assert!(!seen(&r.x, "resume-io"));
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    reads_again(&r.x, &[]);
+    r.x.expect(argv::resume_io("pvc-1"), ok(""));
+    let w = r.pass(&[volume(GIB)], &stuck).await;
+    assert!(!acks(&w)[0].ok);
+    assert_eq!(r.rec.frozen(), Vec::<String>::new());
+}
+
+/// An exiting agent never resumes a volume whose round could still take a
+/// copy elsewhere.
+#[tokio::test(start_paused = true)]
+async fn an_exit_resumes_only_what_no_round_needs() {
+    use SnapshotPhase as P;
+    async fn thaw(r: &mut Rig, s: Snapshot, give_up: bool) -> Vec<super::RoundToFail> {
+        let w = r
+            .rec
+            .thaw(&[Arc::new(volume(GIB))], &[Arc::new(s)], give_up)
+            .await;
+        r.x.assert_done();
+        w
+    }
+    let at = |mut s: Snapshot| {
+        s.metadata.resource_version = Some("7".into());
+        s
+    };
+    let mut r = Rig::new(&healthy(), up_host());
+    suspend_pass(&mut r).await;
+
+    // Not taken here: the round fails at once, IO frozen until that is stored.
+    for (phase, give_up) in [
+        (P::Suspending, false),
+        (P::Taking, false),
+        (P::Taking, true),
+    ] {
+        let s = at(acked(phase, round_ack(P::Suspending, true)));
+        let rounds = thaw(&mut r, s, give_up).await;
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0].volume, "pvc-1");
+        let (write, version) = &rounds[0].acks[0];
+        assert_eq!(version.as_deref(), Some("7"));
+        let ack = &acks(std::slice::from_ref(write))[0];
+        assert_eq!((ack.phase, ack.ok), (phase, false));
+    }
+    // Taken here: the round may still end well, then give_up ends it and
+    // the ack keeps naming the copy.
+    let taken = at(acked(P::Taking, round_ack(P::Taking, true)));
+    assert!(thaw(&mut r, taken.clone(), false).await.is_empty());
+    let rounds = thaw(&mut r, taken, true).await;
+    let ack = &acks(std::slice::from_ref(&rounds[0].acks[0].0))[0];
+    assert_eq!((ack.ok, ack.taken_pool.as_deref()), (false, Some(POOL)));
+    // Its status lost: no ack can end it.
+    let mut lost = snapshot(P::Taking);
+    lost.status = None;
+    lost.metadata.finalizers = Some(vec![model::keys::FINALIZER_SNAPSHOT.into()]);
+    assert!(thaw(&mut r, lost, true).await.is_empty());
+    assert_eq!(r.rec.frozen(), ["pvc-1"]);
+    assert!(!seen(&r.x, "resume-io"));
+
+    // Over, or already failed by this node.
+    for s in [
+        snapshot(P::Ready),
+        acked(P::Taking, round_ack(P::Suspending, false)),
+    ] {
+        let mut r = Rig::new(&healthy(), up_host());
+        suspend_pass(&mut r).await;
+        r.x.expect(argv::resume_io("pvc-1"), ok(""));
+        assert!(thaw(&mut r, s, false).await.is_empty());
+        assert_eq!(r.rec.frozen(), Vec::<String>::new());
+    }
+}
+
 /// A status lost mid round, or being rebuilt, keeps IO frozen to the
 /// agent's own deadline; any other phase ends the freeze at once.
 #[tokio::test(start_paused = true)]

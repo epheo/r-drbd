@@ -62,6 +62,8 @@ Each node keeps its own deadlines, on its own clock:
 - it resumes IO 4 minutes after its own suspend, even when the controller or the API server is gone; the snapshot then fails unless every copy was already taken.
 
 So IO stays frozen about 4 minutes at most.
+An agent that stops mid round, for an update say, first ends its part: it fails the round unless its copy is already taken, and resumes IO once the API server has stored that.
+When the API server does not answer, IO stays frozen until the next agent runs on that node.
 A node resumes before its deadline only when the Snapshot whose round froze its IO reaches a phase past the round; one whose phase vanished keeps IO frozen up to the deadline, so every copy of a round is taken inside one freeze.
 A node that is no longer suspended when it should be (a reboot, a resume on its deadline) fails the snapshot.
 A replica attached during the round never suspended, so it fails the snapshot too.
