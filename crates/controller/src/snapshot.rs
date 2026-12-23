@@ -1171,6 +1171,19 @@ pub fn restore_size(v: &Volume) -> u64 {
     usable.map_or(v.spec.size_bytes, |u| u.min(v.spec.size_bytes))
 }
 
+/// Wait before trying again a phase write that did not land mid round: IO
+/// is frozen, and nothing changed that would wake a pass before the resync.
+const FROZEN_RETRY: Duration = Duration::from_secs(1);
+
+/// When to look again after the phase write of a round.
+fn after_write(landed: bool, from: SnapshotPhase, bound: Option<Duration>) -> Option<Duration> {
+    let frozen = matches!(from, SnapshotPhase::Suspending | SnapshotPhase::Taking);
+    if !landed && frozen {
+        return Some(FROZEN_RETRY);
+    }
+    bound
+}
+
 /// Writes the outcome of one step; returns when to look again.
 #[allow(clippy::too_many_arguments)]
 async fn apply_step(
@@ -1229,9 +1242,8 @@ async fn apply_step(
             }
             info!(snapshot = name, ?from, to = ?phase, error = ?wanted.last_error, "snapshot round");
             wanted.phase = Some(phase);
-            if write(api, s, wanted).await
-                && let Some(uid) = v.uid()
-            {
+            let landed = write(api, s, wanted).await;
+            if landed && let Some(uid) = v.uid() {
                 if phase == SnapshotPhase::Ready {
                     memory.round_failures.remove(&uid);
                 } else if phase == SnapshotPhase::Failed {
@@ -1242,7 +1254,7 @@ async fn apply_step(
                         .insert(uid, Failures { at, count, silent });
                 }
             }
-            bound(ctx, phase)
+            after_write(landed, from, bound(ctx, phase))
         }
     }
 }
@@ -1324,6 +1336,16 @@ mod tests {
             error: (!ok).then(|| "boom".into()),
             ..SnapshotAck::new(node, phase)
         }
+    }
+
+    #[test]
+    fn a_lost_phase_write_is_retried_while_io_is_frozen() {
+        let bound = Some(Duration::from_secs(120));
+        assert_eq!(after_write(true, P::Suspending, bound), bound);
+        assert_eq!(after_write(false, P::Suspending, bound), Some(FROZEN_RETRY));
+        assert_eq!(after_write(false, P::Taking, None), Some(FROZEN_RETRY));
+        // Nothing is frozen yet: the resync is soon enough.
+        assert_eq!(after_write(false, P::Pending, bound), bound);
     }
 
     fn replica(node: &str, role: Role) -> AssignedReplica {
