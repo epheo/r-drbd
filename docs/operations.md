@@ -168,6 +168,7 @@ Errors:
 - `InvalidSurvivor`: the survivor holds no diskful replica.
 
 A `spec.resolve` set while nothing is split is cleared at once and discards nothing.
+To change your mind while a losing node is away, remove `spec.resolve` or name another survivor: a node that no longer loses keeps its data.
 
 ## Replicas never connect: `PeerUnreachable`
 

@@ -68,6 +68,7 @@ Status:
 | `nodes` | Comma separated diskful nodes |
 | `initializedAt` | First time the volume was Ready |
 | `fileSystem` | File system the node plugin created or inherited |
+| `splitPairs[]` | Replica pairs in split brain: `a`, `b`; the `SplitBrain` condition says the same in words |
 | `attachmentErrors[]` | Attached nodes without a diskless replica: `node`, `reason` (NoPort, TooManyPeers), `message`; an entry goes once the node has a replica or is unpublished |
 | `observedGeneration` | Spec generation the controller last wrote status for |
 | `replicas[]` | `node`, `present`, `diskState`, `syncPercent`, `peers`, `inUse`, `quorum`, `devicePath`, `allocatedBytes`, `sizeBytes`, `observedGeneration`, `lastError`, `unreachablePeers` |

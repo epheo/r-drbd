@@ -12,8 +12,8 @@ use drbd_config::Features;
 use kube::ResourceExt;
 use lvm::report::Lv as LvRow;
 use model::{
-    AssignedReplica, Assignment, Pool, ReplicaStatus, Resolve, Role, Snapshot, SnapshotAck,
-    SnapshotPhase, Volume,
+    AssignedReplica, Assignment, Pool, ReplicaStatus, Role, Snapshot, SnapshotAck, SnapshotPhase,
+    Volume,
 };
 
 use super::{
@@ -292,24 +292,46 @@ fn unready_peers<'a>(
         .collect()
 }
 
+/// The nodes this one is split from, as the controller latched them.
+fn split_peers<'a>(vol: &'a Volume, node: &str) -> Vec<&'a str> {
+    vol.status.as_ref().map_or_default(|st| {
+        st.split_pairs
+            .iter()
+            .filter_map(|p| p.peer_of(node))
+            .collect()
+    })
+}
+
+/// This node and `peer` both took over the survivor's data, so they connect
+/// to each other without a sync.
+fn both_follow(s: &Step<'_>, r: &Resource, peer: &str, survivor: &str) -> bool {
+    let mine = r
+        .connections
+        .get(survivor)
+        .is_some_and(|c| c.state == "Connected")
+        && r.devices
+            .get(&VOLUME)
+            .is_some_and(|d| d.disk.as_deref() == Some("UpToDate"));
+    let entries = s
+        .vol
+        .status
+        .as_ref()
+        .map_or_default(|st| st.replicas.as_slice());
+    mine && entries.iter().any(|e| {
+        e.node == peer
+            && e.disk_state.as_deref() == Some("UpToDate")
+            && e.peers.get(survivor).map(String::as_str) == Some("Connected")
+    })
+}
+
 /// Why this pass must not adjust, if anything.
 fn adjust_blocker(s: &Step<'_>, snapshots: &[Arc<Snapshot>], resolved: bool) -> Option<String> {
     let r = s.res?;
-    // The controller's latched condition outlives an agent restart, which
-    // loses the split-brain helper call.
-    let latched = s.vol.status.as_ref().is_some_and(|st| {
-        model::condition::is_true(&st.conditions, model::condition::types::SPLIT_BRAIN)
-    });
-    let diskful_peer = |p: &str| {
-        s.a.replicas
-            .iter()
-            .any(|x| x.node == p && x.role == Role::Diskful)
-    };
-    if let Some((peer, _)) = r
-        .connections
-        .iter()
-        .find(|(p, c)| c.state == "StandAlone" && (c.split_brain || (latched && diskful_peer(p))))
-    {
+    if let Some(peer) = split_peers(s.vol, &s.mine.node).into_iter().find(|p| {
+        r.connections
+            .get(*p)
+            .is_some_and(|c| c.state == "StandAlone")
+    }) {
         // A reconnect would only split again; spec.resolve decides.
         return Some(format!("split brain with {peer} waits for spec.resolve"));
     }
@@ -417,6 +439,7 @@ impl Reconciler {
         self.init_started.remove(&name);
         self.rebuilt_seen.remove(&name);
         self.repeats.remove(&name);
+        self.unflagged.remove(&name);
         self.slots_swept.remove(&name);
         if mine.is_none() && vol.metadata.deletion_timestamp.is_none() {
             return self.drbd_depart(reads, pools, &name, &lv, res, prev).await;
@@ -883,8 +906,8 @@ impl Reconciler {
             .map(|src| src.snapshot.clone());
 
         let mut resolved = false;
-        if diskful && let (Some(rv), Some(r)) = (&s.vol.spec.resolve, s.res) {
-            resolved = self.resolve(s, rv, r).await?;
+        if diskful && let Some(r) = s.res {
+            resolved = self.resolve(s, r).await?;
         }
 
         if diskful && let Some(r) = s.res {
@@ -1636,59 +1659,69 @@ impl Reconciler {
         Ok(Resize::Done)
     }
 
-    /// Spec.resolve: the non-survivor discards its data once per epoch; the
-    /// survivor reconnects its StandAlone diskful connections. Returns true
-    /// when this pass changed a connection.
-    async fn resolve(&mut self, s: &Step<'_>, rv: &Resolve, r: &Resource) -> Result<bool, String> {
-        let name = s.vol.name_any();
-        // Only while the controller's latched SplitBrain holds: a resolve
-        // left over from an earlier split must not discard a later good side.
-        let split = s.vol.status.as_ref().is_some_and(|st| {
-            model::condition::is_true(&st.conditions, model::condition::types::SPLIT_BRAIN)
-        });
-        if !split {
-            return Ok(false);
-        }
-        let survivor_diskful =
-            s.a.replicas
-                .iter()
-                .any(|x| x.node == rv.survivor && x.role == Role::Diskful);
-        if !survivor_diskful {
-            tracing::warn!(
-                volume = name,
-                survivor = rv.survivor,
-                "resolve survivor is not a diskful replica: ignored"
-            );
-            return Ok(false);
-        }
-        if rv.survivor == self.node {
-            let mut connected = false;
-            for (peer, c) in &r.connections {
-                let diskful_peer =
-                    s.a.replicas
-                        .iter()
-                        .any(|x| &x.node == peer && x.role == Role::Diskful);
-                if diskful_peer && c.state == "StandAlone" {
-                    tracing::info!(volume = name, peer, "survivor reconnecting");
-                    self.drbd_cmd(&argv::connect_peer(&name, peer), DRBD_TIMEOUT)
-                        .await?;
-                    connected = true;
-                }
+    /// Acts on each split pair of this node by itself: a loser discards
+    /// toward the survivor only, since two losers that both discard refuse
+    /// each other for good. Returns true when it changed a connection.
+    async fn resolve(&mut self, s: &Step<'_>, r: &Resource) -> Result<bool, String> {
+        let name = &s.vol.name_any();
+        let survivor = s
+            .vol
+            .spec
+            .resolve
+            .as_ref()
+            .map(|x| x.survivor.as_str())
+            .filter(|n| {
+                s.a.replicas
+                    .iter()
+                    .any(|x| x.node == *n && x.role == Role::Diskful)
+            });
+        let mut changed = false;
+        for peer in split_peers(s.vol, &self.node) {
+            // A missing connection is the adjust's work.
+            let Some(state) = r.connections.get(peer).map(|c| c.state.as_str()) else {
+                continue;
+            };
+            if state == "Connected" {
+                continue;
             }
-            return Ok(connected);
+            let alone = state == "StandAlone";
+            if survivor == Some(peer) {
+                if alone {
+                    self.discard_toward(s, r, peer).await?;
+                    changed = true;
+                }
+                continue;
+            }
+            // Its discard flag, from a survivor since changed or withdrawn,
+            // would still give up this node's data once the peer returns.
+            let may_connect =
+                survivor.is_some_and(|n| n == self.node || both_follow(s, r, peer, n));
+            if alone && !may_connect {
+                continue;
+            }
+            let unflagged = self.unflagged.get(name).is_some_and(|p| p.contains(peer));
+            // A Primary never discards, and del-peer under writes is a risk
+            // for nothing.
+            if !unflagged && !r.is_primary() {
+                self.drop_discard_flag(s, name, peer).await?;
+                changed = true;
+            } else if alone {
+                tracing::info!(volume = name, peer, "reconnecting after a split brain");
+                self.drbd_cmd(&argv::connect_peer(name, peer), DRBD_TIMEOUT)
+                    .await?;
+                changed = true;
+            }
         }
-        let standalone = r
-            .connections
-            .get(&rv.survivor)
-            .is_some_and(|c| c.state == "StandAlone");
-        let key = (
-            name.clone(),
-            rv.survivor.clone(),
-            s.vol.metadata.generation.unwrap_or_default(),
-        );
-        if !standalone || self.resolved.contains(&key) {
-            return Ok(false);
-        }
+        Ok(changed)
+    }
+
+    async fn discard_toward(
+        &mut self,
+        s: &Step<'_>,
+        r: &Resource,
+        survivor: &str,
+    ) -> Result<(), String> {
+        let name = &s.vol.name_any();
         if r.is_primary() || s.prev.is_some_and(|p| p.in_use) {
             return Err(format!(
                 "resolve needs the volume unpublished on {}",
@@ -1697,15 +1730,47 @@ impl Reconciler {
         }
         tracing::warn!(
             volume = name,
-            survivor = rv.survivor,
+            survivor,
             "discarding local data to resolve split brain"
         );
-        self.drbd_cmd(&argv::disconnect(&name), DRBD_TIMEOUT)
+        if let Some(p) = self.unflagged.get_mut(name) {
+            p.remove(survivor);
+        }
+        self.drbd_cmd(&argv::disconnect_peer(name, survivor), DRBD_TIMEOUT)
             .await?;
-        self.drbd_cmd(&argv::connect_discard(&name), DRBD_TIMEOUT)
+        self.drbd_cmd(&argv::connect_discard(name, survivor), DRBD_TIMEOUT)
             .await?;
-        self.resolved.insert(key);
-        Ok(true)
+        Ok(())
+    }
+
+    /// Connects `peer` anew, without a discard flag a former resolve may
+    /// have left on the connection.
+    async fn drop_discard_flag(
+        &mut self,
+        s: &Step<'_>,
+        name: &str,
+        peer: &str,
+    ) -> Result<(), String> {
+        let Some(id) =
+            s.a.replicas
+                .iter()
+                .find(|x| x.node == peer)
+                .map(|x| x.node_id)
+        else {
+            return Ok(());
+        };
+        tracing::info!(volume = name, peer, "new connection without a discard flag");
+        self.drbd_cmd(&argv::disconnect_peer(name, peer), DRBD_TIMEOUT)
+            .await?;
+        self.drbd_cmd(&argv::del_peer(name, id), DRBD_TIMEOUT)
+            .await?;
+        // At once: until then the peer is missing from the quorum.
+        self.drbd_cmd(&argv::adjust(name), DRBD_TIMEOUT).await?;
+        self.unflagged
+            .entry(name.to_owned())
+            .or_default()
+            .insert(peer.to_owned());
+        Ok(())
     }
 
     async fn probe_port(&self, mine: &AssignedReplica) -> Result<(), String> {

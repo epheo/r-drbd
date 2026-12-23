@@ -1413,11 +1413,7 @@ fn may_attach(v: &Volume, node: &str) -> Result<(), Status> {
 /// Writes on a side of a split that later loses are thrown away, so only
 /// the chosen survivor may open the volume.
 fn split_refusal(v: &Volume, node: &str) -> Option<Status> {
-    let split = condition::get(
-        &v.status.as_ref()?.conditions,
-        condition::types::SPLIT_BRAIN,
-    )
-    .filter(|c| c.status == condition::TRUE)?;
+    let pair = v.status.as_ref()?.split_pairs.first()?;
     let name = v.name_any();
     match v.spec.resolve.as_ref().map(|r| r.survivor.as_str()) {
         Some(s) if s == node => None,
@@ -1425,8 +1421,8 @@ fn split_refusal(v: &Volume, node: &str) -> Option<Status> {
             "volume {name}: split brain being resolved toward {s}"
         ))),
         None => Some(Status::failed_precondition(format!(
-            "volume {name}: {}",
-            split.message
+            "volume {name}: split brain between {} and {}; set spec.resolve.survivor",
+            pair.a, pair.b
         ))),
     }
 }

@@ -391,8 +391,9 @@ pub struct Reconciler {
     lvm: Lvm,
     orphans_logged: HashSet<String>,
     drbd: DrbdEnv,
-    /// (volume, survivor, generation) of the split-brain resolutions done.
-    resolved: HashSet<(String, String, i64)>,
+    /// Per volume, the split peers whose connection this agent run knows to
+    /// carry no discard flag: DRBD does not show it.
+    unflagged: HashMap<String, HashSet<String>>,
     /// Last pass facts of each replicated volume, for event refreshes.
     facts: HashMap<String, Facts>,
     /// Volumes whose first data this node makes current, with when it
@@ -482,7 +483,7 @@ impl Reconciler {
                 model::keys::RES_DIR,
                 Arc::new(Mutex::new(Tracker::default())),
             ),
-            resolved: HashSet::new(),
+            unflagged: HashMap::new(),
             facts: HashMap::new(),
             init_started: HashMap::new(),
             pass_wanted: false,

@@ -25,8 +25,8 @@ fn command_lines() {
     assert_eq!(j(argv::del_peer("r", 2)), "drbdsetup del-peer r 2");
     assert_eq!(j(argv::forget_peer("r", 2)), "drbdsetup forget-peer r 2");
     assert_eq!(
-        j(argv::connect_discard("r")),
-        "drbdadm connect --discard-my-data r"
+        j(argv::connect_discard("r", "n2")),
+        "drbdadm connect --discard-my-data r:n2"
     );
     assert_eq!(j(argv::connect_peer("r", "n2")), "drbdadm connect r:n2");
     assert_eq!(j(argv::status_json("r")), "drbdsetup status --json r");
@@ -36,7 +36,10 @@ fn command_lines() {
     );
     assert_eq!(j(argv::status("r")), "drbdsetup status r");
     assert_eq!(j(argv::down("r")), "drbdsetup down r");
-    assert_eq!(j(argv::disconnect("r")), "drbdadm disconnect r");
+    assert_eq!(
+        j(argv::disconnect_peer("r", "n2")),
+        "drbdadm disconnect r:n2"
+    );
     assert_eq!(
         j(argv::suspend_io(1000)),
         "drbdsetup suspend-io 1000 --bdev-freeze=no"

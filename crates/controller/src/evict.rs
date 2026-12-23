@@ -18,7 +18,7 @@ pub struct Input<'a> {
     pub entries: &'a [ReplicaStatus],
     /// status.initializedAt is set.
     pub initialized: bool,
-    pub split_pairs: &'a BTreeSet<crate::volume::Pair>,
+    pub split_pairs: &'a BTreeSet<model::SplitPair>,
     /// Phase Ready: every replica up, UpToDate and connected.
     pub ready: bool,
     /// A Snapshot of this volume in Suspending or Taking: a node that
@@ -155,16 +155,17 @@ fn common_precondition(i: &Input<'_>, node: &str) -> Option<String> {
 /// the Node of a dead one. With that side dead this is the only way out,
 /// since the split ends only when both sides connect or one leaves.
 fn split_precondition(i: &Input<'_>, node: &str) -> Option<String> {
-    let (a, b) = i.split_pairs.first()?;
-    if let Some((a, b)) = i.split_pairs.iter().find(|(a, b)| a != node && b != node) {
-        return Some(format!("split brain between {a} and {b}"));
+    let own = i.split_pairs.first()?;
+    if let Some(p) = i.split_pairs.iter().find(|p| p.peer_of(node).is_none()) {
+        return Some(format!("split brain between {} and {}", p.a, p.b));
     }
     match i.spec.resolve.as_ref().map(|r| r.survivor.as_str()) {
         Some(s) if s == node => Some(format!("{node} is the survivor of spec.resolve")),
         Some(_) => None,
         None if !(i.node_exists)(node) => None,
         None => Some(format!(
-            "split brain between {a} and {b}; set spec.resolve.survivor first"
+            "split brain between {} and {}; set spec.resolve.survivor first",
+            own.a, own.b
         )),
     }
 }
