@@ -52,4 +52,8 @@ vm 1 podman run --rm --privileged --pid host --network host --uts host \
     -e R_DRBD_TEST_VG="$VG" -e R_DRBD_TEST_THIN=thin -e R_DRBD_TEST_DIR="$DIR" \
     --entrypoint /host-test localhost/r-drbd:ci \
     --ignored --test-threads=1 "$@" 2>&1 | tee "$WORKDIR/logs/host-suite.log"
+grep -qE '^test result: ok\. [1-9]' "$WORKDIR/logs/host-suite.log" || {
+    echo "no host test ran"
+    exit 1
+}
 vm_same_boot 1

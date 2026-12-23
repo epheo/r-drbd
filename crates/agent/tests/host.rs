@@ -80,12 +80,12 @@ static THIN: &Setting = &THIN_SETTING;
 static TEST_DIR: &Setting = &TEST_DIR_SETTING;
 const GIB: u64 = 1 << 30;
 
-fn enabled() -> bool {
-    let on = std::env::var("R_DRBD_HOST_TEST").is_ok_and(|v| v == "1");
-    if !on {
-        eprintln!("R_DRBD_HOST_TEST != 1: skipped");
-    }
-    on
+/// Never a skip: a lane that lost the flag would pass without a test.
+fn assert_enabled() {
+    assert!(
+        std::env::var("R_DRBD_HOST_TEST").is_ok_and(|v| v == "1"),
+        "these tests change the host's LVM and DRBD: set R_DRBD_HOST_TEST=1"
+    );
 }
 
 /// The agent's own prefix when `R_DRBD_HOST_NS` is set.
@@ -166,9 +166,7 @@ async fn lv_field(lv: &str, field: &str) -> String {
 #[tokio::test]
 #[ignore = "needs root and the test VG"]
 async fn lvm_lifecycle() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let lvm = lvm();
     clean(&lvm, "rw-l-a").await;
     let cap = lvm.probe_pool(VG, THIN).await.unwrap();
@@ -374,9 +372,7 @@ async fn guest_drbdadm(args: &[&str]) {
 #[tokio::test]
 #[ignore = "needs root, drbd-utils and the test VG"]
 async fn guest_signatures_stay_hidden() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let lvm = lvm();
     guest_clean(&lvm).await;
     for lv in ["rw-l-g1", "rw-l-g2"] {
@@ -497,9 +493,7 @@ fn entry(writes: &[StatusWrite], name: &str) -> model::ReplicaStatus {
 #[tokio::test]
 #[ignore = "needs root and the test VG"]
 async fn reconcile_decision_table() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     clean(&lvm(), "rw-l-r").await;
     let mut rec = Reconciler::new("host", Arc::new(exec()));
     let pools = [pool()];
@@ -738,9 +732,7 @@ fn block_cap() -> Option<VolumeCapability> {
 #[tokio::test]
 #[ignore = "needs root and the test VG"]
 async fn csi_node_cycle() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let lvm = lvm();
     clean(&lvm, "rw-l-c").await;
     let lv = "rw-l-c1";
@@ -909,9 +901,7 @@ fn write_msdos_label(dev: &str) {
 #[tokio::test]
 #[ignore = "needs root and the test VG"]
 async fn stage_refuses_partition_table() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let lvm = lvm();
     clean(&lvm, "rw-l-p").await;
     let lv = "rw-l-p1";
@@ -1011,9 +1001,7 @@ fn fs_uuid(dev: &str) -> String {
 #[tokio::test]
 #[ignore = "needs root and the test VG"]
 async fn restored_xfs_mounts_next_to_its_source() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let lvm = lvm();
     clean(&lvm, "rw-l-u").await;
     let (src, snap, copy) = ("rw-l-u1", "rw-l-u1+snap", "rw-l-u2");
@@ -1084,9 +1072,7 @@ fn fs_label(dev: &str) -> String {
 #[tokio::test]
 #[ignore = "needs root and the test VG"]
 async fn stage_adopts_xfs_without_a_record() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let lvm = lvm();
     clean(&lvm, "rw-l-f").await;
     let lv = "rw-l-f1";

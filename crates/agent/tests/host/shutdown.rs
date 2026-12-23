@@ -8,7 +8,7 @@ use agent::node;
 use agent::shutdown::{self, Answer, PodProbe, Verdict};
 use k8s_openapi::api::core::v1::Pod;
 
-use super::enabled;
+use super::assert_enabled;
 
 fn exec() -> Arc<dyn agent::Exec> {
     Arc::new(super::exec())
@@ -26,9 +26,7 @@ impl PodProbe for NoApi {
 #[tokio::test]
 #[ignore = "needs a running systemd host"]
 async fn local_probes_say_running() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let x = exec();
     let t0 = std::time::Instant::now();
     assert_eq!(shutdown::probe_preparing(x.as_ref()).await, Answer::No);
@@ -42,9 +40,7 @@ async fn local_probes_say_running() {
 #[tokio::test]
 #[ignore = "needs a running systemd host"]
 async fn inhibitor_list_parses() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let x = exec();
     let out = x
         .run(&shutdown::inhibitors_argv(), node::CHECK_TIMEOUT)
@@ -66,9 +62,7 @@ async fn inhibitor_list_parses() {
 #[tokio::test]
 #[ignore = "needs a host with drbd-utils"]
 async fn host_units_and_force_option() {
-    if !enabled() {
-        return;
-    }
+    assert_enabled();
     let x = exec();
     let out = x
         .run(&node::host_units_argv(), node::CHECK_TIMEOUT)
