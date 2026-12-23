@@ -62,6 +62,7 @@ fn volume(name: &str, size: u64, replicas: u32) -> Volume {
                     pool: Some(POOL.into()),
                     node_id: 0,
                     port: None,
+                    address: None,
                     role: Role::Diskful,
                 }],
                 minor: None,

@@ -632,7 +632,7 @@ impl Reconciler {
             .flat_map(|r| &r.connections)
             .filter_map(|(peer, c)| {
                 let r = a.replicas.iter().find(|r| &r.node == peer)?;
-                let target = drbd::socket(peer, r.port, &self.addresses).ok()?;
+                let target = drbd::socket(r).ok()?;
                 let (fresh, epoch) = lease(peer);
                 Some((
                     peer.clone(),
@@ -662,13 +662,16 @@ impl Reconciler {
             return;
         }
         // From the address DRBD uses here, as source-keyed rules see it.
-        let from = self.addresses.get(&self.node).copied();
+        let from = |volume: &str| {
+            let vol = vols.iter().find(|v| v.name_any() == volume)?;
+            Some(drbd::socket(self.my_replica(vol)?).ok()?.ip())
+        };
         // Boxed: a stream of borrowing closures trips the Send check of
         // the spawned reconcile loop.
         let probes: Vec<futures::future::BoxFuture<'static, std::io::Result<()>>> = due
             .iter()
-            .map(|(_, _, target)| {
-                let (host, target) = (self.drbd.host.clone(), *target);
+            .map(|(volume, _, target)| {
+                let (host, target, from) = (self.drbd.host.clone(), *target, from(volume));
                 Box::pin(
                     async move { host.connect(from, target, crate::peer::PROBE_TIMEOUT).await },
                 ) as futures::future::BoxFuture<'static, _>
@@ -901,7 +904,6 @@ impl Reconciler {
             volume: name,
             assignment: s.a,
             backing: backing.map(|(p, _)| p),
-            addresses: &self.addresses,
             chunk_bytes: backing.and_then(|(_, c)| c),
             access_mode: s.vol.spec.access_mode,
         };
@@ -1680,17 +1682,13 @@ impl Reconciler {
     }
 
     async fn probe_port(&self, mine: &AssignedReplica) -> Result<(), String> {
-        let addr = self
-            .addresses
-            .get(&self.node)
-            .ok_or_else(|| format!("node {} has no InternalIP", self.node))?;
-        let port = mine.port.ok_or("assignment has no port for this node")?;
-        let (host, ip) = (self.drbd.host.clone(), *addr);
+        let at = drbd::socket(mine)?;
+        let (host, ip, port) = (self.drbd.host.clone(), at.ip(), at.port());
         let busy = tokio::task::spawn_blocking(move || host.port_in_use(ip, port))
             .await
             .map_err(|e| e.to_string())?;
         if busy {
-            return Err(format!("DRBD port {port} on {addr} is in use"));
+            return Err(format!("DRBD port {port} on {ip} is in use"));
         }
         Ok(())
     }

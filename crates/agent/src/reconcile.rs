@@ -9,7 +9,6 @@
 //! the LV and its metadata stay as an orphan.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -378,8 +377,6 @@ pub struct Reconciler {
     lvm: Lvm,
     orphans_logged: HashSet<String>,
     drbd: DrbdEnv,
-    /// DRBD address of every node, from its InternalIP.
-    addresses: BTreeMap<String, IpAddr>,
     /// (volume, survivor, generation) of the split-brain resolutions done.
     resolved: HashSet<(String, String, i64)>,
     /// Last pass facts of each replicated volume, for event refreshes.
@@ -471,7 +468,6 @@ impl Reconciler {
                 model::keys::RES_DIR,
                 Arc::new(Mutex::new(Tracker::default())),
             ),
-            addresses: BTreeMap::new(),
             resolved: HashSet::new(),
             facts: HashMap::new(),
             init_started: HashMap::new(),
@@ -582,10 +578,6 @@ impl Reconciler {
 
     pub fn set_peer_leases(&mut self, leases: BTreeMap<String, crate::peer::PeerLease>) {
         self.peer_leases = Some(leases);
-    }
-
-    pub fn set_addresses(&mut self, addresses: BTreeMap<String, IpAddr>) {
-        self.addresses = addresses;
     }
 
     /// One pass over the current objects. Returns only writes that change

@@ -55,7 +55,7 @@ Spec:
 | `source.snapshot` | string | Snapshot to restore from; immutable |
 | `source.snapshotUid` | string | That Snapshot's uid, written by the CSI driver; immutable. A Snapshot of the name with another uid counts as absent; a source without a uid restores nothing |
 | `resolve.survivor` | string | Split brain resolution; cleared when done |
-| `assignment` | object | Written by the controller: replicas with node, pool, node id, port and role (diskful, diskless, tiebreaker), DRBD minor and secret. Do not edit: an entry keeps its node id and port, a diskful one its role and pool, and a diskful one leaves only through `evict` |
+| `assignment` | object | Written by the controller: replicas with node, pool, node id, port, address and role (diskful, diskless, tiebreaker), DRBD minor and secret. Do not edit: an entry keeps its node id and port, a diskful one its role and pool, and a diskful one leaves only through `evict` |
 
 Status:
 

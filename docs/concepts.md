@@ -23,7 +23,8 @@ All four kinds are cluster scoped, in group `r-drbd.io/v1alpha1`.
 - **NodeDisks**: the whole disks of one node, as its agent sees them; read-only.
 
 Nodes are the Kubernetes Node objects.
-A node's DRBD address is its InternalIP.
+A node's DRBD address is its InternalIP, recorded in the Volume's assignment.
+It stays there when the Node object is deleted, so the remaining replicas keep working.
 
 ## Local and replicated volumes
 

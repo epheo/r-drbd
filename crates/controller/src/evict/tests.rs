@@ -10,6 +10,7 @@ fn rep(node: &str, id: u8, port: u16, role: Role) -> AssignedReplica {
         pool: (role == Role::Diskful).then(|| format!("p-{node}")),
         node_id: id,
         port: Some(port),
+        address: None,
         role,
     }
 }

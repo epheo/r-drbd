@@ -114,6 +114,7 @@ pub fn allocate(
                 pool: Some(first.pool.clone()),
                 node_id: 0,
                 port: None,
+                address: None,
                 role: Role::Diskful,
             }],
             minor: None,
@@ -139,6 +140,7 @@ pub fn allocate(
             pool: pool.map(str::to_owned),
             node_id,
             port: Some(port),
+            address: None,
             role,
         });
     }
@@ -148,6 +150,22 @@ pub fn allocate(
         secret: Some(secret(&entropy.secret)),
         initial_up_to_date_node: Some(first.node.clone()),
     })
+}
+
+/// Brings each replica's address up to its Node; a Node that is gone or has
+/// none leaves the last one. True when something changed.
+pub fn refresh_addresses(a: &mut Assignment, nodes: &BTreeMap<String, String>) -> bool {
+    let mut changed = false;
+    // Without DRBD nothing listens.
+    for r in a.replicas.iter_mut().filter(|r| r.port.is_some()) {
+        if let Some(now) = nodes.get(&r.node)
+            && r.address.as_ref() != Some(now)
+        {
+            r.address = Some(now.clone());
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -173,6 +191,29 @@ mod tests {
         assert_eq!(a.replicas[0].role, Role::Diskful);
         assert!(a.minor.is_none() && a.secret.is_none());
         assert!(a.initial_up_to_date_node.is_none());
+    }
+
+    #[test]
+    fn addresses_follow_the_nodes_and_outlive_them() {
+        let two = [chosen("n1", "p1"), chosen("n2", "p2")];
+        let mut a = allocate(&two, None, &Used::default(), E).unwrap();
+        let mut nodes: BTreeMap<String, String> = [("n1", "10.0.0.1"), ("n2", "10.0.0.2")]
+            .map(|(n, ip)| (n.to_owned(), ip.to_owned()))
+            .into();
+        let of = |a: &Assignment| -> Vec<Option<String>> {
+            a.replicas.iter().map(|r| r.address.clone()).collect()
+        };
+        assert!(refresh_addresses(&mut a, &nodes));
+        assert_eq!(of(&a), [Some("10.0.0.1".into()), Some("10.0.0.2".into())]);
+        assert!(!refresh_addresses(&mut a, &nodes), "nothing moved");
+        // n2 is dead and its Node deleted; n1 got a new address.
+        nodes.remove("n2");
+        nodes.insert("n1".into(), "10.0.0.9".into());
+        assert!(refresh_addresses(&mut a, &nodes));
+        assert_eq!(of(&a), [Some("10.0.0.9".into()), Some("10.0.0.2".into())]);
+
+        let mut local = allocate(&two[..1], None, &Used::default(), E).unwrap();
+        assert!(!refresh_addresses(&mut local, &nodes));
     }
 
     #[test]
@@ -235,6 +276,7 @@ mod tests {
                     pool: None,
                     node_id: 0,
                     port: Some(p),
+                    address: None,
                     role: Role::Diskful,
                 })
                 .collect(),

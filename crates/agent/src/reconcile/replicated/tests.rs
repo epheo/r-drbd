@@ -190,10 +190,9 @@ impl Rig {
         env.down_wait = Duration::ZERO;
         env.adjust_retry = vec![Duration::ZERO; 2];
         let live = Arc::new(ScriptedLive::default());
-        let mut rec = Reconciler::new(node, x.clone())
+        let rec = Reconciler::new(node, x.clone())
             .with_drbd(env)
             .with_live(live.clone());
-        rec.set_addresses(addresses(&["n1", "n2", "n3"]));
         Self {
             live,
             x,
@@ -265,17 +264,6 @@ impl Drop for Rig {
     }
 }
 
-/// n1 at 10.0.0.1 and so on.
-fn addresses(nodes: &[&str]) -> BTreeMap<String, IpAddr> {
-    nodes
-        .iter()
-        .map(|n| {
-            let ip: IpAddr = format!("10.0.0.{}", &n[1..]).parse().unwrap();
-            ((*n).to_owned(), ip)
-        })
-        .collect()
-}
-
 /// The dry run plans `planned`.
 fn dry(x: &ScriptedExec, planned: &str) {
     x.expect(argv::adjust_dry_run("pvc-1"), ok(planned));
@@ -315,12 +303,14 @@ fn pool() -> Arc<Pool> {
     pool_on(NODE)
 }
 
+/// n1 at 10.0.0.1 and so on.
 fn replica(node: &str, id: u8, role: Role) -> AssignedReplica {
     AssignedReplica {
         node: node.into(),
         pool: (role == Role::Diskful).then(|| format!("pool-{node}")),
         node_id: id,
         port: Some(11000),
+        address: Some(format!("10.0.0.{}", &node[1..])),
         role,
     }
 }
@@ -1941,7 +1931,6 @@ async fn diskless_tiebreaker_creation() {
 async fn missing_settings_are_left_out_and_logged_once() {
     let mut r = Rig::on("n3", &[], FakeHost::default());
     r.rec.drbd.features = Some(Features::default());
-    r.rec.set_addresses(addresses(&["n1", "n2", "n3", "n4"]));
     let x = r.x.clone();
     let mut v = volume(GIB);
     v.spec

@@ -480,6 +480,12 @@
                             "items": {
                               "description": "Old and new entries correlate by node through the list map. A\ntiebreaker or diskless entry may become diskful (an evict move); a\ndiskful one never changes.",
                               "properties": {
+                                "address": {
+                                  "description": "The Node's InternalIP, its DRBD address. Follows the Node while that\nexists and stays once it is deleted: the peers of a dead node still\nneed its connection in their DRBD configuration, where it counts\nfor quorum.",
+                                  "maxLength": 45,
+                                  "nullable": true,
+                                  "type": "string"
+                                },
                                 "node": {
                                   "maxLength": 253,
                                   "minLength": 1,

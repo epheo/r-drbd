@@ -739,6 +739,7 @@ async fn attachment_failure_is_per_node() {
                 pool: Some("p".into()),
                 node_id: id,
                 port: Some(*model::keys::PORT_RANGE.start()),
+                address: None,
                 role: model::Role::Diskful,
             })
             .collect(),

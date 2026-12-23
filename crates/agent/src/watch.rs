@@ -1,6 +1,5 @@
-//! Reflector caches of Pool, Volume, Snapshot and Node (every node: peers'
-//! InternalIPs are DRBD addresses), the agent Leases (peers' runs), and the
-//! trigger that wakes the reconciler.
+//! Reflector caches of Pool, Volume and Snapshot, the agent Leases (peers'
+//! runs), and the trigger that wakes the reconciler.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +9,6 @@ use hyper_timeout::TimeoutConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::Node;
 use kube::client::{ClientBuilder, ConfigExt};
 use kube::runtime::reflector::{self, Store};
 use kube::runtime::{WatchStreamExt, watcher};
@@ -119,7 +117,6 @@ pub struct Stores {
     pub pools: Store<Pool>,
     pub volumes: Store<Volume>,
     pub snapshots: Store<Snapshot>,
-    pub nodes: Store<Node>,
     pub leases: Store<Lease>,
 }
 
@@ -135,7 +132,6 @@ impl Stores {
         self.pools.wait_until_ready().await?;
         self.volumes.wait_until_ready().await?;
         self.snapshots.wait_until_ready().await?;
-        self.nodes.wait_until_ready().await?;
         self.leases.wait_until_ready().await
     }
 }
@@ -175,7 +171,6 @@ pub fn start(client: &Client, namespace: &str, trigger: &Arc<Trigger>) -> (Store
         pools: spawn(&mut tasks, Api::all(client.clone()), all(), trigger.clone()),
         volumes: spawn(&mut tasks, Api::all(client.clone()), all(), trigger.clone()),
         snapshots: spawn(&mut tasks, Api::all(client.clone()), all(), trigger.clone()),
-        nodes: spawn(&mut tasks, Api::all(client.clone()), all(), trigger.clone()),
         // Every agent renews each 10 s: no pass per renewal, passes read the cache.
         leases: spawn(
             &mut tasks,
@@ -190,6 +185,7 @@ pub fn start(client: &Client, namespace: &str, trigger: &Arc<Trigger>) -> (Store
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k8s_openapi::api::core::v1::Node;
 
     #[tokio::test(start_paused = true)]
     async fn coalesces_and_resyncs() {

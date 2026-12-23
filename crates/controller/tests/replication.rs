@@ -1412,6 +1412,61 @@ async fn set_cordoned(client: &Client, name: &str, cordoned: bool) {
         .expect("cordon");
 }
 
+async fn set_address(client: &Client, name: &str, ip: &str) {
+    Api::<Node>::all(client.clone())
+        .patch_status(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({ "status": { "addresses": [
+                { "type": "Hostname", "address": name },
+                { "type": "InternalIP", "address": ip },
+            ] } })),
+        )
+        .await
+        .expect("node address");
+}
+
+fn addresses_of(v: &Volume) -> BTreeMap<&str, &str> {
+    v.spec.assignment.as_ref().map_or_default(|a| {
+        a.replicas
+            .iter()
+            .filter_map(|r| Some((r.node.as_str(), r.address.as_deref()?)))
+            .collect()
+    })
+}
+
+/// The peers of a dead node still need its address in their DRBD
+/// configuration once its Node is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_addresses_outlive_their_node() {
+    let assets = require_envtest!();
+    let (_env, client, _cfg, _ctl) = setup(&assets).await;
+    for (n, ip) in [("n1", "10.0.0.1"), ("n2", "10.0.0.2"), ("n3", "10.0.0.3")] {
+        node(&client, n, true).await;
+        set_address(&client, n, ip).await;
+    }
+    pool(&client, "p1", "n1", "fast", 100 * GIB).await;
+    pool(&client, "p2", "n2", "fast", 100 * GIB).await;
+    create_volume(&client, "rep", volume_spec(GIB, 2, "fast")).await;
+    volume_where(&client, "rep", |v| {
+        addresses_of(v)
+            == BTreeMap::from([("n1", "10.0.0.1"), ("n2", "10.0.0.2"), ("n3", "10.0.0.3")])
+    })
+    .await;
+
+    Api::<Node>::all(client.clone())
+        .delete("n2", &DeleteParams::default())
+        .await
+        .expect("delete node");
+    // A later write proves the passes saw the Node go.
+    set_address(&client, "n1", "10.0.0.9").await;
+    volume_where(&client, "rep", |v| {
+        addresses_of(v)
+            == BTreeMap::from([("n1", "10.0.0.9"), ("n2", "10.0.0.2"), ("n3", "10.0.0.3")])
+    })
+    .await;
+}
+
 /// Waits for an EvictionBlocked Event with exactly `message`.
 async fn blocked_event(client: &Client, message: &str) -> Event {
     support::eventually(Duration::from_secs(20), || async {

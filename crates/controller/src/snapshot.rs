@@ -1354,6 +1354,7 @@ mod tests {
             pool: (role == Role::Diskful).then(|| format!("p-{node}")),
             node_id: 0,
             port: None,
+            address: None,
             role,
         }
     }

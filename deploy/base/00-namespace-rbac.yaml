@@ -99,7 +99,7 @@ rules:
     verbs: ["patch"]
   - apiGroups: [""]
     resources: ["nodes"]
-    verbs: ["get", "list", "watch", "patch"]
+    verbs: ["get", "patch"]
   # Warnings about the node's shutdown setup, as core Events on the Node:
   # one per node and reason, read to bump its count.
   - apiGroups: [""]

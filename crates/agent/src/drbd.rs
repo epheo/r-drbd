@@ -353,7 +353,6 @@ pub struct FileInputs<'a> {
     pub assignment: &'a Assignment,
     /// Backing LV path when this replica is diskful.
     pub backing: Option<&'a str>,
-    pub addresses: &'a BTreeMap<String, IpAddr>,
     pub chunk_bytes: Option<u64>,
     pub access_mode: model::AccessMode,
 }
@@ -375,16 +374,19 @@ pub fn peers<'a>(a: &'a Assignment, me: &'a AssignedReplica) -> Vec<&'a Assigned
         .collect()
 }
 
-pub(crate) fn socket(
-    node: &str,
-    port: Option<u16>,
-    addresses: &BTreeMap<String, IpAddr>,
-) -> Result<SocketAddr, String> {
-    let ip = addresses
-        .get(node)
-        .ok_or_else(|| format!("node {node} has no InternalIP"))?;
-    let port = port.ok_or_else(|| format!("assignment has no port for node {node}"))?;
-    Ok(SocketAddr::new(*ip, port))
+pub(crate) fn socket(r: &AssignedReplica) -> Result<SocketAddr, String> {
+    let node = &r.node;
+    let ip = r
+        .address
+        .as_deref()
+        .ok_or_else(|| format!("assignment has no address for node {node}: no InternalIP?"))?;
+    let ip = ip
+        .parse()
+        .map_err(|e| format!("address {ip:?} of node {node}: {e}"))?;
+    let port = r
+        .port
+        .ok_or_else(|| format!("assignment has no port for node {node}"))?;
+    Ok(SocketAddr::new(ip, port))
 }
 
 /// The resource as this node sees it: itself and the peers it connects to.
@@ -401,7 +403,7 @@ pub fn resource<'a>(i: &'a FileInputs<'a>) -> Result<FileResource<'a>, String> {
         Ok(FileHost {
             name: &r.node,
             node_id: r.node_id,
-            address: socket(&r.node, r.port, i.addresses)?,
+            address: socket(r)?,
             disk,
             // An attachment's client must not decide quorum ties; the
             // assigned tiebreaker and diskful replicas may.
@@ -829,17 +831,6 @@ fn on_line(tracker: &Mutex<Tracker>, notify: &Notify, line: &str) -> Option<Stri
         Err(e) => return Some(format!("{e}: {line}")),
     }
     None
-}
-
-/// The InternalIP of a Node, the DRBD address.
-pub fn internal_ip(node: &k8s_openapi::api::core::v1::Node) -> Option<IpAddr> {
-    node.status
-        .as_ref()?
-        .addresses
-        .as_ref()?
-        .iter()
-        .filter(|a| a.type_ == "InternalIP")
-        .find_map(|a| a.address.parse().ok())
 }
 
 #[cfg(test)]
