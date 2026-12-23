@@ -297,9 +297,6 @@ pub(crate) struct Memory {
     pub(crate) pending: HashMap<String, (Option<String>, Assignment)>,
     /// Split-brain pairs latched per Volume uid (volume::drbd_conditions).
     pub(crate) split: HashMap<String, BTreeSet<volume::Pair>>,
-    /// Volume uids whose spec.resolve has seen SplitBrain True; only those
-    /// get the field cleared once resynced.
-    pub(crate) resolving: HashSet<String>,
     /// initializedAt as last written, per Volume uid, so an apply built
     /// from a store copy that lags behind that write cannot drop it.
     pub(crate) initialized: HashMap<String, k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
@@ -485,7 +482,6 @@ async fn pass(ctx: &Ctx<'_>, memory: &mut Memory) -> Option<Duration> {
     memory.assigned.retain(|uid, (rv, _)| current(uid, rv));
     memory.pending.retain(|uid, (rv, _)| current(uid, rv));
     memory.split.retain(|uid, _| seen.contains_key(uid));
-    memory.resolving.retain(|uid| seen.contains_key(uid));
     memory.initialized.retain(|uid, _| seen.contains_key(uid));
     memory.evict_blocked.retain(|uid, _| seen.contains_key(uid));
     memory.attach_failed.retain(|uid, _| seen.contains_key(uid));

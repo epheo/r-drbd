@@ -907,13 +907,10 @@ impl Controller for Csi {
             .await
             .map_err(|e| kube_status("reading volume", &e))?
             .ok_or_else(|| Status::not_found(format!("volume {name} not found")))?;
-        // The reconciler never gives it a replica, so the wait would only
-        // end in DeadlineExceeded. Already attached: a repeat publish keeps
-        // its replica and stays idempotent.
-        if v.spec.evict.contains(&node) && !v.spec.attachments.contains(&node) {
-            return Err(Status::failed_precondition(format!(
-                "node {node} is being evicted from volume {name}"
-            )));
+        // Already attached: a repeat publish keeps its replica and stays
+        // idempotent.
+        if !v.spec.attachments.contains(&node) {
+            may_attach(&v, &node)?;
         }
         if self.stores.node(&node).is_none() {
             return Err(Status::not_found(format!("node {node} not found")));
@@ -955,6 +952,10 @@ impl Controller for Csi {
                 e.node == node && e.present && e.observed_generation.unwrap_or(0) >= generation
             }) {
                 return e.device_path.clone().map(Ok);
+            }
+            // Its agent holds the new spec back until the split ends.
+            if let Some(e) = split_refusal(&v, &node) {
+                return Some(Err(e));
             }
             // The generation keeps a failure from before this attachment
             // out; the reconciler retries on later passes, the CO on this error.
@@ -1394,6 +1395,39 @@ fn ready_outcome(name: &str, v: Arc<Volume>, generation: i64, requested: u64) ->
             Some(Err((Status::failed_precondition(msg), reported)))
         }
         _ => None,
+    }
+}
+
+/// Refuses at once what the wait for a device would only time out on.
+fn may_attach(v: &Volume, node: &str) -> Result<(), Status> {
+    // The reconciler never gives it a replica.
+    if v.spec.evict.iter().any(|n| n == node) {
+        return Err(Status::failed_precondition(format!(
+            "node {node} is being evicted from volume {}",
+            v.name_any()
+        )));
+    }
+    split_refusal(v, node).map_or(Ok(()), Err)
+}
+
+/// Writes on a side of a split that later loses are thrown away, so only
+/// the chosen survivor may open the volume.
+fn split_refusal(v: &Volume, node: &str) -> Option<Status> {
+    let split = condition::get(
+        &v.status.as_ref()?.conditions,
+        condition::types::SPLIT_BRAIN,
+    )
+    .filter(|c| c.status == condition::TRUE)?;
+    let name = v.name_any();
+    match v.spec.resolve.as_ref().map(|r| r.survivor.as_str()) {
+        Some(s) if s == node => None,
+        Some(s) => Some(Status::failed_precondition(format!(
+            "volume {name}: split brain being resolved toward {s}"
+        ))),
+        None => Some(Status::failed_precondition(format!(
+            "volume {name}: {}",
+            split.message
+        ))),
     }
 }
 

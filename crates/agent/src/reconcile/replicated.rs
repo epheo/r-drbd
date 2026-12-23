@@ -895,7 +895,10 @@ impl Reconciler {
         }
 
         match adjust_blocker(s, snapshots, resolved) {
-            Some(why) => tracing::debug!(volume = name, why, "adjust held"),
+            Some(why) => {
+                tracing::debug!(volume = name, why, "adjust held");
+                complete = false;
+            }
             None => {
                 if let Some(held) = self.adjust_if_needed(s, &name).await? {
                     // Only the adjust waits; the rest of the pass runs.
