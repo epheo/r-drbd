@@ -1,6 +1,7 @@
 //! Volume reconciler: placement and allocation, status aggregation from
 //! the agents' replica entries, deletion.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -241,23 +242,29 @@ fn gaps<'a>(
     g
 }
 
-/// QuorumLost and SplitBrain from the reachable diskful replicas, plus the
-/// split pairs to latch. Split brain needs both sides StandAlone toward
+/// QuorumLost from the reachable replicas that hold data or are in use,
+/// SplitBrain from the reachable diskful ones, plus the split pairs to latch. Split brain needs both sides StandAlone toward
 /// each other (one side alone is a plain disconnect); once seen it holds
 /// until both sides report Connected to each other, because the agent
 /// re-adjusts a StandAlone connection and DRBD cycles through Connecting
 /// before dropping to StandAlone again.
 fn drbd_conditions(
+    assignment: &Assignment,
     diskful: &[&str],
     entries: &HashMap<&str, &model::ReplicaStatus>,
     nodes: &Nodes<'_>,
     latched: &BTreeSet<SplitPair>,
 ) -> (Cond, Cond, BTreeSet<SplitPair>) {
     let known = |n: &str| entries.get(n).copied().filter(|_| (nodes.reachable)(n));
-    let no_quorum: Vec<&str> = diskful
+    // An idle tiebreaker or diskless entry without quorum freezes no IO.
+    let no_quorum: Vec<&str> = assignment
+        .replicas
         .iter()
-        .copied()
-        .filter(|n| known(n).is_some_and(|e| e.present && e.quorum == Some(false)))
+        .map(|r| (r.node.as_str(), r.role == Role::Diskful))
+        .filter(|(n, diskful)| {
+            known(n).is_some_and(|e| e.present && e.quorum == Some(false) && (*diskful || e.in_use))
+        })
+        .map(|(n, _)| n)
         .collect();
     let quorum = if no_quorum.is_empty() {
         Cond::new(FALSE, reason::QUORATE, "")
@@ -592,21 +599,21 @@ pub fn aggregate_nodes(
         .collect();
     let g = gaps(assignment, &diskful, &entries, nodes);
     let (quorum_lost, split_brain, split_pairs) =
-        drbd_conditions(&diskful, &entries, nodes, latched);
+        drbd_conditions(assignment, &diskful, &entries, nodes, latched);
     let peer_unreachable = peer_unreachable(assignment, &entries, nodes, &split_pairs);
     let (usable_bytes, primary) =
         known_values(assignment, &diskful, &entries, status, nodes, generation);
     let node_list = (!diskful.is_empty()).then(|| diskful.join(","));
-    let was_ready =
-        status.is_some_and(|s| matches!(s.phase, VolumePhase::Ready | VolumePhase::Degraded));
+    // Not the stored phase: a pass on a lagging store that wrote Provisioning
+    // over the first Ready would keep it there until the gap heals.
+    let was_ready = status.is_some_and(|s| s.initialized_at.is_some());
     let errors = replica_errors(status);
 
     let parts = describe(&g);
     let gap = parts.join("; ");
     let with_errors = |m: String| join_errors(m, &errors);
-    let initialized_before = was_ready || status.is_some_and(|s| s.initialized_at.is_some());
     let (phase, mut ready, degraded) = if parts.is_empty() {
-        all_up(size_bytes, usable_bytes, initialized_before, &errors)
+        all_up(size_bytes, usable_bytes, was_ready, &errors)
     } else {
         let why = if !g.unreachable.is_empty() {
             reason::NODE_UNREACHABLE
@@ -668,13 +675,16 @@ pub fn aggregate_nodes(
 /// replica gets one (alloc::next_node_id, so never an id this write
 /// frees; lowest free port on that node). A node in spec.evict
 /// never gets a new one, but keeps the one it has while attached: that is
-/// a running workload. Diskful and tiebreaker entries never change. A node
-/// that cannot get a replica is reported and never holds back another.
+/// a running workload. Nor does a node whose agent has not removed the
+/// diskful replica that left it: the new entry would meet the old resource,
+/// up under another node id. Diskful and tiebreaker entries never change. A
+/// node that cannot get a replica is reported and never holds back another.
 /// The assignment is None when nothing changes.
 pub fn converge_attachments(
     a: &Assignment,
     attachments: &[String],
     evict: &[String],
+    entries: &[model::ReplicaStatus],
     used: &Used,
 ) -> (Option<Assignment>, Vec<AttachmentError>) {
     let mut out = a.clone();
@@ -684,6 +694,15 @@ pub fn converge_attachments(
     let mut failed = Vec::new();
     for node in attachments {
         if evict.contains(node) || out.replicas.iter().any(|r| r.node == *node) {
+            continue;
+        }
+        // One agent undoing a diskless entry takes seconds and keeps its id.
+        if entries.iter().any(|e| e.node == *node && holds_disk(e)) {
+            failed.push(attach_error(
+                node,
+                AttachmentErrorReason::Departing,
+                &"its agent has not removed the replica evicted from it yet",
+            ));
             continue;
         }
         let node_id = alloc::next_node_id(a, &out);
@@ -723,13 +742,17 @@ pub fn converge_attachments(
 fn attach_error(
     node: &str,
     reason: AttachmentErrorReason,
-    cause: &alloc::AllocError,
+    cause: &dyn std::fmt::Display,
 ) -> AttachmentError {
     AttachmentError {
         node: node.to_owned(),
         reason,
         message: format!("no diskless replica on {node}: {cause}"),
     }
+}
+
+fn holds_disk(e: &model::ReplicaStatus) -> bool {
+    e.disk_state.is_some() && !eq(e.disk_state.as_ref(), "Diskless")
 }
 
 /// Controller-owned part of a Volume status, as compared and applied.
@@ -1110,11 +1133,20 @@ impl Health {
         a: &Assignment,
         latched: &BTreeSet<SplitPair>,
         seen: &ProbesSeen,
+        initialized: Option<&Time>,
     ) -> Summary {
+        // The store may lag behind the write that set it.
+        let status = v.status.as_ref().map(|s| match initialized {
+            Some(t) if s.initialized_at.is_none() => Cow::Owned(VolumeStatus {
+                initialized_at: Some(t.clone()),
+                ..s.clone()
+            }),
+            _ => Cow::Borrowed(s),
+        });
         aggregate_nodes(
             v.spec.size_bytes,
             a,
-            v.status.as_ref(),
+            status.as_deref(),
             &Nodes {
                 ready: &|n| self.ready.contains(n),
                 reachable: &|n| !self.unreachable.contains(n),
@@ -1183,7 +1215,8 @@ async fn reconcile(
         let (a, attach_errors) = converge(memory, placing, api, v, a).await;
         let seen = memory.probes_seen(v);
         memory.set_probe_wait(v, health.awaiting(v, &seen));
-        let mut summary = health.summarize(v, &a, &memory.latched(v), &seen);
+        let mut summary =
+            health.summarize(v, &a, &memory.latched(v), &seen, memory.initialized_at(v));
         memory.latch(v, summary.split_pairs.clone());
         evict_step(ctx, memory, placing, api, v, &a, &mut summary).await;
         remove_orphans(health, api, v, &a).await;
@@ -1273,8 +1306,14 @@ async fn converge(
     if v.spec.replicas < 2 || a.minor.is_none() {
         return (a, Vec::new());
     }
-    let (next, mut failed) =
-        converge_attachments(&a, &v.spec.attachments, &v.spec.evict, &placing.used);
+    let entries = v.status.as_ref().map_or_default(|s| s.replicas.as_slice());
+    let (next, mut failed) = converge_attachments(
+        &a,
+        &v.spec.attachments,
+        &v.spec.evict,
+        entries,
+        &placing.used,
+    );
     failed.sort_by(|x, y| x.node.cmp(&y.node));
     let converged = next.is_some();
     let mut next = next.unwrap_or_else(|| a.clone());
@@ -1747,7 +1786,8 @@ async fn delete(memory: &mut Memory, api: &Api<Volume>, v: &Volume, health: &Hea
         set_finalizer(api, v, FINALIZER_VOLUME, false).await;
         return;
     }
-    let mut summary = health.summarize(v, &a, &memory.latched(v), &memory.probes_seen(v));
+    let seen = memory.probes_seen(v);
+    let mut summary = health.summarize(v, &a, &memory.latched(v), &seen, memory.initialized_at(v));
     summary.ready = Cond::new(
         FALSE,
         reason::DELETING,
@@ -1809,10 +1849,13 @@ pub async fn write_assignment(api: &Api<Volume>, v: &Volume, a: &Assignment) -> 
     outcome
 }
 
-/// An Unknown write keeps its minor and ports from every later allocation
-/// until the store shows whether it landed.
+/// An Unknown write keeps its minor, ports and room from every later
+/// allocation until the store shows whether it landed.
 fn reserve_unknown(memory: &mut Memory, placing: &mut Placing, v: &Volume, a: Assignment) {
     placing.used.add(&a);
+    for (node, pool) in crate::pool::added(memory.assignment(v), &a) {
+        placing.reserve(node, pool, v.spec.size_bytes);
+    }
     memory.reserve(v, a);
 }
 
@@ -2184,6 +2227,8 @@ mod tests {
         VolumeStatus {
             phase,
             replicas,
+            initialized_at: matches!(phase, VolumePhase::Ready | VolumePhase::Degraded)
+                .then(crate::now),
             ..VolumeStatus::default()
         }
     }
@@ -2846,10 +2891,25 @@ mod tests {
         r[0].quorum = Some(true);
         // A tiebreaker without quorum is not a diskful replica.
         r[2].quorum = Some(false);
-        let s = aggregate(G, &two, Some(&status(VolumePhase::Ready, r)), &|_| true);
+        let s = aggregate(
+            G,
+            &two,
+            Some(&status(VolumePhase::Ready, r.clone())),
+            &|_| true,
+        );
         assert_eq!(s.quorum_lost.status, TRUE);
         assert_eq!(s.quorum_lost.reason, reason::NO_QUORUM);
         assert_eq!(s.quorum_lost.message, "no quorum on n2");
+        // In use it freezes IO like any other.
+        r[2].in_use = true;
+        let s = aggregate(
+            G,
+            &two,
+            Some(&status(VolumePhase::Ready, r.clone())),
+            &|_| true,
+        );
+        assert_eq!(s.quorum_lost.message, "no quorum on n2, n3");
+        r[2].in_use = false;
 
         // One side StandAlone is a disconnect, not a split brain.
         let mut r = healthy();
@@ -3013,10 +3073,10 @@ mod tests {
         let att = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         // Nodes with a diskful or tiebreaker replica need nothing.
         assert_eq!(
-            converge_attachments(&two, &att(&["n1", "n3"]), &[], &used),
+            converge_attachments(&two, &att(&["n1", "n3"]), &[], &[], &used),
             (None, vec![])
         );
-        let a = converge_attachments(&two, &att(&["n4"]), &[], &used)
+        let a = converge_attachments(&two, &att(&["n4"]), &[], &[], &used)
             .0
             .unwrap();
         let added = a.replicas.last().unwrap();
@@ -3032,27 +3092,38 @@ mod tests {
         );
         assert_eq!(a.replicas[..3], two.replicas[..]);
         assert_eq!(
-            converge_attachments(&a, &att(&["n4"]), &[], &used),
+            converge_attachments(&a, &att(&["n4"]), &[], &[], &used),
             (None, vec![])
         );
         // Unpublished (or a missed unpublish): the diskless entry goes, the
         // tiebreaker stays.
-        let back = converge_attachments(&a, &[], &[], &used).0.unwrap();
+        let back = converge_attachments(&a, &[], &[], &[], &used).0.unwrap();
         assert_eq!(back, two);
         // spec.evict: no new diskless entry; an attached one is a running
         // workload and stays until the attachment goes.
         assert_eq!(
-            converge_attachments(&two, &att(&["n4"]), &att(&["n4"]), &used),
+            converge_attachments(&two, &att(&["n4"]), &att(&["n4"]), &[], &used),
             (None, vec![])
         );
         assert_eq!(
-            converge_attachments(&a, &att(&["n4"]), &att(&["n4"]), &used),
+            converge_attachments(&a, &att(&["n4"]), &att(&["n4"]), &[], &used),
             (None, vec![])
         );
-        let back = converge_attachments(&a, &[], &att(&["n4"]), &used)
+        let back = converge_attachments(&a, &[], &att(&["n4"]), &[], &used)
             .0
             .unwrap();
         assert_eq!(back, two);
+        // Evicted, its agent down: the diskful replica is still there.
+        let left = entry("n4", true, "UpToDate", G, false);
+        let (next, failed) =
+            converge_attachments(&two, &att(&["n4"]), &[], std::slice::from_ref(&left), &used);
+        assert_eq!(next, None);
+        assert_eq!(failed[0].reason, AttachmentErrorReason::Departing);
+        // A diskless one on its way out is taken over.
+        let left = entry("n4", true, "Diskless", 0, false);
+        let (next, failed) =
+            converge_attachments(&two, &att(&["n4"]), &[], std::slice::from_ref(&left), &used);
+        assert_eq!((next, failed), (Some(a), vec![]));
     }
 
     #[test]
@@ -3083,7 +3154,7 @@ mod tests {
             .collect();
         let used = Used::from_assignments(&full);
         let att = ["n4".to_owned(), "n5".to_owned(), "n6".to_owned()];
-        let (next, failed) = converge_attachments(&a, &att, &[], &used);
+        let (next, failed) = converge_attachments(&a, &att, &[], &[], &used);
         let next = next.unwrap();
         // n9 is detached: gone, and its node id 3 waits for a later write.
         let ids: Vec<(&str, u8)> = next
@@ -3120,10 +3191,11 @@ mod tests {
                 },
             })
             .collect();
-        let (next, failed) = converge_attachments(&crowded, &["n5".into()], &[], &Used::default());
+        let (next, failed) =
+            converge_attachments(&crowded, &["n5".into()], &[], &[], &Used::default());
         assert_eq!(failed[0].reason, AttachmentErrorReason::TooManyPeers);
         let (next, failed) =
-            converge_attachments(&next.unwrap(), &["n5".into()], &[], &Used::default());
+            converge_attachments(&next.unwrap(), &["n5".into()], &[], &[], &Used::default());
         assert!(failed.is_empty(), "{failed:?}");
         let added = next.unwrap();
         assert!(
@@ -3136,14 +3208,19 @@ mod tests {
         crowded.replicas[7].role = Role::Diskful;
         crowded.replicas[8].role = Role::Diskless;
         let attached = ["m8".to_owned(), "n5".to_owned()];
-        let (next, failed) = converge_attachments(&crowded, &attached, &[], &Used::default());
+        let (next, failed) = converge_attachments(&crowded, &attached, &[], &[], &Used::default());
         assert_eq!(next, None);
         assert_eq!(
             (failed[0].node.as_str(), failed[0].reason),
             ("n5", AttachmentErrorReason::TooManyPeers)
         );
-        let (next, failed) =
-            converge_attachments(&crowded, &["n5".into(), "n6".into()], &[], &Used::default());
+        let (next, failed) = converge_attachments(
+            &crowded,
+            &["n5".into(), "n6".into()],
+            &[],
+            &[],
+            &Used::default(),
+        );
         assert_eq!(failed.len(), 2, "m8's id waits a write: {failed:?}");
         assert!(next.unwrap().replicas.iter().all(|r| r.node != "m8"));
     }

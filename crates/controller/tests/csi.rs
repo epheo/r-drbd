@@ -13,8 +13,9 @@ use csi::v1::volume_capability::{AccessMode, AccessType, BlockVolume, MountVolum
 use csi::v1::volume_content_source::{SnapshotSource, Type as SourceType};
 use csi::v1::{
     CapacityRange, ControllerExpandVolumeRequest, ControllerPublishVolumeRequest,
-    CreateSnapshotRequest, CreateVolumeRequest, GetCapacityRequest, Topology, TopologyRequirement,
-    ValidateVolumeCapabilitiesRequest, VolumeCapability, VolumeContentSource,
+    CreateSnapshotRequest, CreateVolumeRequest, DeleteSnapshotRequest, GetCapacityRequest,
+    Topology, TopologyRequirement, ValidateVolumeCapabilitiesRequest, VolumeCapability,
+    VolumeContentSource,
 };
 use k8s_openapi::api::core::v1::PersistentVolumeClaim;
 use kube::Api;
@@ -519,6 +520,14 @@ async fn wffc_reschedule_and_restore_topology() {
         Some("n2")
     );
 
+    // Its copies are on Pools of another tier.
+    let mut req = restore("pvc-r5", "snapshot-w", &[], &[]);
+    req.parameters.insert("tier".into(), "slow".into());
+    let err = svc.create_volume(Request::new(req)).await.unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument, "{err}");
+    assert!(err.message().contains("tier slow"), "{err}");
+    assert!(get_volume(&client, "pvc-r5").await.is_none());
+
     // The snapshot does not fit the caller's limit.
     let mut req = restore("pvc-r3", "snapshot-w", &[], &[]);
     req.capacity_range = Some(CapacityRange {
@@ -551,6 +560,28 @@ async fn wffc_reschedule_and_restore_topology() {
     let err = svc.create_volume(Request::new(req)).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
     assert!(err.message().contains("RestoreNodeConflict"), "{err}");
+
+    // A retry of a restore that is done, its snapshot deleted since.
+    svc.delete_snapshot(Request::new(DeleteSnapshotRequest {
+        snapshot_id: "snapshot-w".into(),
+        ..DeleteSnapshotRequest::default()
+    }))
+    .await
+    .unwrap();
+    let again = |name: &str| restore(name, "snapshot-w", &["n1", "n2"], &["n1"]);
+    let v = svc
+        .create_volume(Request::new(again("pvc-r2")))
+        .await
+        .unwrap()
+        .into_inner()
+        .volume
+        .unwrap();
+    assert_eq!(v.accessible_topology, [topology("n2")]);
+    let err = svc
+        .create_volume(Request::new(again("pvc-r6")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
 }
 
 fn block(mode: Mode) -> VolumeCapability {

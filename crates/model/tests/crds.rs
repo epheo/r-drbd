@@ -73,7 +73,7 @@ fn per_node_lists_are_maps_keyed_by_node() {
     assert_eq!(errors["x-kubernetes-list-map-keys"], json!(["node"]));
     assert_eq!(
         errors["items"]["properties"]["reason"]["enum"],
-        json!(["NoPort", "TooManyPeers"])
+        json!(["NoPort", "TooManyPeers", "Departing"])
     );
     assert_eq!(
         errors["items"]["required"],

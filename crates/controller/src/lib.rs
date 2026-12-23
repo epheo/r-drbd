@@ -302,7 +302,7 @@ pub(crate) struct Memory {
     pub(crate) split: HashMap<String, BTreeSet<model::SplitPair>>,
     /// initializedAt as last written, per Volume uid, so an apply built
     /// from a store copy that lags behind that write cannot drop it.
-    pub(crate) initialized: HashMap<String, k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
+    pub(crate) initialized: HashMap<String, Time>,
     /// Per Volume uid: the EvictionBlocked text last sent as an Event, so a
     /// block that lasts emits one Event per reason, not one per pass.
     pub(crate) evict_blocked: HashMap<String, String>,
@@ -341,18 +341,25 @@ impl Memory {
         pending.or(v.spec.assignment.as_ref())
     }
 
+    /// A write of unknown outcome the store has not moved past.
+    pub(crate) fn pending(&self, v: &model::Volume) -> Option<&Assignment> {
+        self.pending
+            .get(v.metadata.uid.as_deref()?)
+            .filter(|(rv, _)| *rv == v.metadata.resource_version)
+            .map(|(_, a)| a)
+    }
+
+    /// initializedAt as this process last wrote it.
+    pub(crate) fn initialized_at(&self, v: &model::Volume) -> Option<&Time> {
+        self.initialized.get(v.metadata.uid.as_deref()?)
+    }
+
     /// Minors and ports held by stored, written and pending assignments.
     pub(crate) fn used(&self, volumes: &[std::sync::Arc<model::Volume>]) -> alloc::Used {
         let mut used =
             alloc::Used::from_assignments(volumes.iter().filter_map(|v| self.assignment(v)));
         for v in volumes {
-            let pending = v
-                .metadata
-                .uid
-                .as_deref()
-                .and_then(|uid| self.pending.get(uid))
-                .filter(|(rv, _)| *rv == v.metadata.resource_version);
-            if let Some((_, a)) = pending {
+            if let Some(a) = self.pending(v) {
                 used.add(a);
             }
         }

@@ -706,6 +706,10 @@
                         "rule": "self.accessMode != 'ReadWriteMany' || self.replicas >= 2"
                       },
                       {
+                        "message": "a pool pin needs replicas 1",
+                        "rule": "!has(self.pool) || self.replicas == 1"
+                      },
+                      {
                         "message": "source is immutable",
                         "rule": "has(self.source) == has(oldSelf.source) && (!has(self.source) || self.source == oldSelf.source)"
                       },
@@ -735,7 +739,8 @@
                             "reason": {
                               "enum": [
                                 "NoPort",
-                                "TooManyPeers"
+                                "TooManyPeers",
+                                "Departing"
                               ],
                               "type": "string"
                             }
@@ -1032,7 +1037,17 @@
                         "type": "integer"
                       }
                     },
-                    "type": "object"
+                    "type": "object",
+                    "x-kubernetes-validations": [
+                      {
+                        "message": "initializedAt is set once",
+                        "rule": "!has(oldSelf.initializedAt) || (has(self.initializedAt) && self.initializedAt == oldSelf.initializedAt)"
+                      },
+                      {
+                        "message": "fileSystem is set once",
+                        "rule": "!has(oldSelf.fileSystem) || (has(self.fileSystem) && self.fileSystem == oldSelf.fileSystem)"
+                      }
+                    ]
                   }
                 },
                 "required": [

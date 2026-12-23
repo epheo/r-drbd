@@ -202,6 +202,8 @@ async fn volume_spec_holes_are_closed() {
     let attach = json!({ "attachments": ["n1"] });
     assert_eq!(patch(&api, "legacy", attach).await, None);
 
+    let e = patch(&api, "v", json!({ "pool": "p1" })).await.unwrap();
+    assert!(e.contains("a pool pin needs replicas 1"), "{e}");
     // The evict list is bounded: the assignment rule walks it.
     let many: Vec<String> = (0..33).map(|i| format!("n{i}")).collect();
     let e = patch(&api, "v", json!({ "evict": many })).await.unwrap();
@@ -275,5 +277,37 @@ async fn snapshot_spec_rules() {
         api.patch(name, &PatchParams::default(), &Patch::Merge(labels))
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volume_status_facts_are_set_once() {
+    let assets = require_envtest!();
+    let env = Env::start(&assets).await;
+    let api = api::<Volume>(&env.client().await);
+    create(&api, "Volume", "v", volume_spec()).await;
+    let patch = async |status: Value| {
+        api.patch_status(
+            "v",
+            &PatchParams::default(),
+            &Patch::Merge(json!({ "status": status })),
+        )
+        .await
+        .err()
+        .map(|e| e.to_string())
+    };
+    let facts = json!({ "initializedAt": "2026-01-02T03:04:05Z", "fileSystem": "xfs" });
+    assert_eq!(patch(facts.clone()).await, None);
+    assert_eq!(patch(facts).await, None);
+    assert_eq!(patch(json!({ "primary": "n1" })).await, None);
+    for (field, other) in [
+        ("initializedAt", json!("2026-01-02T03:04:06Z")),
+        ("fileSystem", json!("ext4")),
+    ] {
+        for value in [other, Value::Null] {
+            let e = patch(json!({ field: value.clone() })).await;
+            let e = e.unwrap_or_else(|| panic!("{field} = {value} taken"));
+            assert!(e.contains(&format!("{field} is set once")), "{e}");
+        }
     }
 }
