@@ -31,6 +31,10 @@ pub const BACKOFF_FIRST: Duration = Duration::from_secs(30);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(600);
 /// How long a Failed Snapshot stays before the controller deletes it.
 pub const FAILED_KEPT: Duration = Duration::from_secs(3600);
+/// How long a Snapshot may wait for its round to start. The delete of its
+/// VolumeSnapshot waits as long, and a copy cut much later than asked for
+/// serves no one.
+pub const PENDING_BOUND: Duration = Duration::from_secs(3600);
 /// A held round whose node must renew its agent Lease looks again after
 /// this: a renewal of a fresh Lease wakes no pass.
 const RENEWAL_WAIT: Duration = Duration::from_secs(model::keys::LEASE_RENEW_SECS + 1);
@@ -1125,6 +1129,17 @@ async fn step(
             Err(e) => step = Step::Hold(format!("reading snapshots: {e}")),
         }
     }
+    if phase == SnapshotPhase::Pending
+        && let Step::Hold(why) = &step
+        && waited(s, &crate::now()) >= ctx.cfg.pending_timeout
+    {
+        let error = format!(
+            "not started within {} s: {why}",
+            ctx.cfg.pending_timeout.as_secs()
+        );
+        fail(api, s, current, error).await;
+        return Some(FAILED_KEPT);
+    }
     // A held round looks again when a timed hold ends, not on the resync.
     let wake = match step {
         Step::Hold(_) => [
@@ -1139,6 +1154,24 @@ async fn step(
     };
     let left = apply_step(ctx, memory, api, s, v, phase, current, phase_for, step).await;
     left.or(wake)
+}
+
+/// Time from the Snapshot's creation to `at`.
+fn waited(s: &Snapshot, at: &Time) -> Duration {
+    s.metadata
+        .creation_timestamp
+        .as_ref()
+        .and_then(|t| Duration::try_from(at.0.duration_since(t.0)).ok())
+        .unwrap_or_default()
+}
+
+/// Failed this long after its creation: most likely no round ever ran.
+pub fn gave_up_waiting(s: &Snapshot, pending_timeout: Duration) -> bool {
+    let st = s.status.as_ref();
+    st.is_some_and(|st| st.phase == Some(SnapshotPhase::Failed))
+        && st
+            .and_then(|st| st.phase_since.as_ref())
+            .is_some_and(|t| waited(s, t) >= pending_timeout)
 }
 
 /// Another Snapshot of the volume in its round, as the API server has it.

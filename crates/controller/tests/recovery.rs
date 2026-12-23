@@ -648,8 +648,8 @@ async fn csi_and_placement_wait_on_a_discovery_and_refuse_a_lost_image() {
         snap_phase(s) == Some(SnapshotPhase::Discovering)
     })
     .await;
-    let r = svc.create_snapshot(Request::new(take())).await.unwrap();
-    assert!(!r.into_inner().snapshot.unwrap().ready_to_use);
+    let e = svc.create_snapshot(Request::new(take())).await.unwrap_err();
+    assert_eq!(e.code(), Code::DeadlineExceeded, "{e}");
     let e = svc
         .create_volume(Request::new(restore_request("waits")))
         .await

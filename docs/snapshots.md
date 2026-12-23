@@ -26,7 +26,7 @@ Install the external-snapshotter CRDs and snapshot controller first.
         persistentVolumeClaimName: demo
 
 The CSI driver creates a Snapshot object; `kubectl get snapshots` shows its volume, phase and size.
-A CreateSnapshot retry under the same name replaces a Failed Snapshot with a new attempt, answers not ready while a lost status is being rebuilt, and refuses a Lost Snapshot with FailedPrecondition: take a new snapshot under another name (see [Operations](operations.md#a-lost-snapshot-status)).
+A CreateSnapshot retry under the same name replaces a Failed Snapshot with a new attempt, answers DeadlineExceeded while the snapshot is not Ready, and refuses a Lost Snapshot with FailedPrecondition: take a new snapshot under another name (see [Operations](operations.md#a-lost-snapshot-status)).
 
 A snapshot of a replicated volume waits in Pending, saying why in `lastError`, until:
 
@@ -38,6 +38,9 @@ A snapshot of a replicated volume waits in Pending, saying why in `lastError`, u
 - at most one replica is Primary: no snapshot runs during a two-Primary live migration.
 
 A replica whose agent is down holds every snapshot of its volume; evict or detach it to take one.
+A snapshot that could not start within an hour ends Failed.
+
+Until it is Ready the VolumeSnapshot has neither a handle nor a creation time, and CreateSnapshot is called again: thaw an application you froze only once `readyToUse` is true.
 
 Then:
 

@@ -243,7 +243,7 @@ While it waits:
   After 10 minutes `Ready` reads `DiscoveryIncomplete`, and one `ImageDiscoveryIncomplete` Warning Event names the silent nodes.
 - Deleting that node's Node object changes nothing.
   Deleting its Pool gives up on its copies; a Pool's deletion waits until its node answered, unless its agent is stale or its search fails, and a `DeletionWaitsForDiscovery` Warning Event on the Pool names the Snapshots it waits for.
-- CreateSnapshot answers not ready, and a restore waits.
+- CreateSnapshot answers DeadlineExceeded, and a restore waits.
 - A deleted Snapshot finishes its discovery first, then removes the copies found.
 
 A Lost Snapshot refuses restores (CreateVolume answers FailedPrecondition; a placed restore fails with `SnapshotLost`) and is never replaced: CreateSnapshot answers FailedPrecondition, so take a new snapshot under another name.
