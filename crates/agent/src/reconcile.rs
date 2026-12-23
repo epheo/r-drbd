@@ -33,7 +33,7 @@ mod devices;
 mod live;
 mod replicated;
 pub use live::{KubeLiveVolumes, LiveVolumes, NoLiveVolumes};
-pub use replicated::DrbdEnv;
+pub use replicated::{DrbdEnv, RoundToFail};
 
 const DISK_UP_TO_DATE: &str = "UpToDate";
 const REASON_READY: &str = "ThinPoolReady";
@@ -225,8 +225,22 @@ impl StatusWrite {
     }
 
     pub async fn apply(&self, client: &Client, node: &str) -> Result<(), kube::Error> {
+        self.apply_at(client, node, None).await
+    }
+
+    /// Refused with a conflict unless the object is still at `version`.
+    pub async fn apply_at(
+        &self,
+        client: &Client,
+        node: &str,
+        version: Option<&str>,
+    ) -> Result<(), kube::Error> {
         let params = PatchParams::apply(&model::keys::agent_field_manager(node)).force();
-        let patch = Patch::Apply(self.body());
+        let mut body = self.body();
+        if let Some(v) = version {
+            body["metadata"]["resourceVersion"] = json!(v);
+        }
+        let patch = Patch::Apply(body);
         match self {
             Self::Pool { name, .. } => {
                 Api::<Pool>::all(client.clone())

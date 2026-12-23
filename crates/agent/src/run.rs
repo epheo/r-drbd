@@ -111,6 +111,15 @@ const SHUTDOWN_MAX: Duration = DRAIN
     .saturating_add(shutdown::GUARD_MAX)
     .saturating_add(crate::exec::LVM_CHANGE_WAIT)
     .saturating_add(Duration::from_secs(5));
+/// After the stop, how long a volume whose copy is acked stays frozen for
+/// its round to end: normally the other nodes need a second or two.
+const THAW_WAIT: Duration = Duration::from_secs(20);
+/// After the stop, when a freeze is left to the next agent. Inside DRAIN,
+/// which would abort a write or a resume half way.
+const THAW_GIVE_UP: Duration = Duration::from_secs(40);
+const THAW_RETRY: Duration = Duration::from_secs(1);
+/// One failed ack, tried again by the next round: no backoff of its own.
+const THAW_REQUEST: Duration = Duration::from_secs(5);
 /// How often shutdown says it still waits for an LVM change.
 const CHANGE_WAIT_LOG: Duration = Duration::from_secs(30);
 
@@ -490,6 +499,11 @@ trait Work: Send {
     fn next_deadline(&self) -> Option<tokio::time::Instant> {
         None
     }
+    /// With no pass to come: ends the IO freezes this agent holds. True
+    /// while one is left; `give_up` also ends rounds still worth a wait.
+    async fn thaw(&mut self, _give_up: bool) -> bool {
+        false
+    }
 }
 
 struct Schedule {
@@ -503,46 +517,77 @@ struct Schedule {
 }
 
 /// Passes and refreshes run to completion; `stop` and the gate are only
-/// looked at between them. With the gate closed only refreshes run: they
-/// change nothing on the host and keep the controller's view current.
+/// looked at between them.
 async fn drive(work: &mut dyn Work, mut s: Schedule) {
-    loop {
-        let open = !*s.gate.borrow_and_update();
-        if open {
-            work.pass().await;
-        }
+    passes(work, &mut s).await;
+    wind_down(work, &mut s).await;
+}
+
+/// Until the gate closes or `stop`.
+async fn passes(work: &mut dyn Work, s: &mut Schedule) {
+    while !*s.gate.borrow_and_update() {
+        work.pass().await;
         // Fixed per pass so a stream of refreshes cannot push the resync out.
         let resync = tokio::time::Instant::now() + watch::RESYNC;
         let resync = work.next_deadline().map_or(resync, |d| d.min(resync));
         loop {
-            if open {
-                s.progress.until(resync + watch::COALESCE);
-            } else {
-                s.progress.within(watch::RESYNC);
-            }
+            s.progress.until(resync + watch::COALESCE);
             tokio::select! {
                 biased;
                 () = stopped(&mut s.stop) => return,
-                r = s.gate.changed(), if open => {
+                r = s.gate.changed() => {
                     if r.is_err() {
                         return;
                     }
                     break;
                 }
-                () = s.pass.changed(), if open => {
+                () = s.pass.changed() => {
                     tokio::time::sleep(watch::COALESCE).await;
                     s.pass.drain();
                     break;
                 }
-                () = tokio::time::sleep_until(resync), if open => break,
+                () = tokio::time::sleep_until(resync) => break,
                 () = s.changes.changed() => {
                     tokio::time::sleep(watch::COALESCE).await;
                     s.changes.drain();
-                    if work.refresh().await && open {
+                    if work.refresh().await {
                         break;
                     }
                 }
             }
+        }
+    }
+}
+
+/// No new pass: only IO still frozen for a round is let go, which nothing
+/// else would do until the next agent runs, and refreshes, which change
+/// nothing on the host, keep the controller's view current.
+async fn wind_down(work: &mut dyn Work, s: &mut Schedule) {
+    let mut stopped_at: Option<tokio::time::Instant> = None;
+    loop {
+        let since_stop = stopped_at.map(|t| t.elapsed());
+        let frozen = work.thaw(since_stop.is_some_and(|d| d >= THAW_WAIT)).await;
+        if since_stop.is_some_and(|d| !frozen || d >= THAW_GIVE_UP) {
+            return;
+        }
+        s.progress.within(watch::RESYNC);
+        let retry = if frozen { THAW_RETRY } else { watch::RESYNC };
+        tokio::select! {
+            biased;
+            () = stopped(&mut s.stop), if stopped_at.is_none() => {
+                stopped_at = Some(tokio::time::Instant::now());
+            }
+            () = s.changes.changed() => {
+                tokio::time::sleep(watch::COALESCE).await;
+                s.changes.drain();
+                work.refresh().await;
+            }
+            // A round that ended.
+            () = s.pass.changed(), if frozen => {
+                tokio::time::sleep(watch::COALESCE).await;
+                s.pass.drain();
+            }
+            () = tokio::time::sleep(retry) => {}
         }
     }
 }
@@ -584,6 +629,22 @@ impl Work for LoopWork {
         if rec.take_disks_changed() || pool_set_changed {
             let _ = self.disks.send(crate::inventory::Wake::Lvm);
         }
+    }
+
+    async fn thaw(&mut self, give_up: bool) -> bool {
+        let volumes = self.stores.volumes.state();
+        let snapshots = self.stores.snapshots.state();
+        for round in self.rec.thaw(&volumes, &snapshots, give_up).await {
+            if !self.writer.fail_round(&round).await {
+                break;
+            }
+            self.rec.resume(&round.volume).await;
+        }
+        let frozen = self.rec.frozen();
+        if give_up && !frozen.is_empty() {
+            tracing::warn!(volumes = ?frozen, "IO still suspended while the agent stops");
+        }
+        !frozen.is_empty()
     }
 
     async fn refresh(&mut self) -> bool {
@@ -649,6 +710,27 @@ impl Writer {
     /// A new pass or refresh tries the API again.
     fn revive(&self) {
         self.dead.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// True once the API holds every failed ack of `round`.
+    async fn fail_round(&self, round: &crate::reconcile::RoundToFail) -> bool {
+        for (w, version) in &round.acks {
+            self.progress.within(THAW_REQUEST);
+            let write = w.apply_at(&self.client, &self.node, version.as_deref());
+            let error = match tokio::time::timeout(THAW_REQUEST, write).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::warn!(
+                volume = round.volume,
+                snapshot = w.name(),
+                error,
+                "IO stays suspended: failing the snapshot round did not get through"
+            );
+            return false;
+        }
+        true
     }
 
     /// Applies the writes; returns the Events that did not get through.
@@ -933,6 +1015,67 @@ mod tests {
 
         stop_tx.send_replace(true);
         task.await.unwrap();
+    }
+
+    /// Frozen until `give_up` or `after` thaws.
+    struct Frozen {
+        after: u32,
+        log: Arc<Mutex<Vec<(bool, u64)>>>,
+        start: tokio::time::Instant,
+    }
+
+    #[async_trait::async_trait]
+    impl Work for Frozen {
+        async fn pass(&mut self) {}
+        async fn refresh(&mut self) -> bool {
+            false
+        }
+        async fn thaw(&mut self, give_up: bool) -> bool {
+            self.log
+                .lock()
+                .unwrap()
+                .push((give_up, self.start.elapsed().as_secs()));
+            self.after = self.after.saturating_sub(1);
+            self.after > 0
+        }
+    }
+
+    /// Runs `drive` with `stop` at once; the thaws and when it returned.
+    async fn stop_frozen(after: u32) -> (Vec<(bool, u64)>, u64) {
+        let start = tokio::time::Instant::now();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (_gate_tx, gate) = tokio::sync::watch::channel(false);
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+        let schedule = Schedule {
+            pass: Arc::new(Trigger::default()),
+            changes: Arc::new(Trigger::default()),
+            gate,
+            stop,
+            progress: node::Progress::default(),
+        };
+        let mut work = Frozen {
+            after,
+            log: log.clone(),
+            start,
+        };
+        stop_tx.send_replace(true);
+        drive(&mut work, schedule).await;
+        let thaws = log.lock().unwrap().clone();
+        (thaws, start.elapsed().as_secs())
+    }
+
+    /// Also without the gate: the CSI server died, or drbd-utils appeared.
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_waits_for_frozen_io_and_gives_up_in_time() {
+        let (thaws, end) = stop_frozen(4).await;
+        assert_eq!(end, 2, "ends with the freeze: {thaws:?}");
+        assert!(thaws.iter().all(|(give_up, _)| !give_up));
+
+        let (thaws, end) = stop_frozen(u32::MAX).await;
+        assert_eq!(end, THAW_GIVE_UP.as_secs());
+        let first = thaws.iter().find(|(give_up, _)| *give_up).unwrap();
+        assert_eq!(first.1, THAW_WAIT.as_secs());
+        assert!(THAW_GIVE_UP + THAW_REQUEST < DRAIN);
     }
 
     #[test]

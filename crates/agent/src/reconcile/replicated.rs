@@ -12,8 +12,8 @@ use drbd_config::Features;
 use kube::ResourceExt;
 use lvm::report::Lv as LvRow;
 use model::{
-    AssignedReplica, Assignment, Pool, ReplicaStatus, Resolve, Role, Snapshot, SnapshotPhase,
-    Volume,
+    AssignedReplica, Assignment, Pool, ReplicaStatus, Resolve, Role, Snapshot, SnapshotAck,
+    SnapshotPhase, Volume,
 };
 
 use super::{
@@ -122,6 +122,30 @@ fn holds_freeze(s: &Snapshot) -> bool {
             ),
             None => s.status_lost(),
         }
+}
+
+/// The Snapshots that keep `vol` frozen; `round` is the uid of the one the
+/// freeze was made for, None when unknown.
+fn holding<'a>(vol: &Volume, snaps: &[&'a Snapshot], round: Option<&str>) -> Vec<&'a Snapshot> {
+    snaps
+        .iter()
+        .copied()
+        .filter(|s| s.is_of(vol) && holds_freeze(s))
+        .filter(|s| round.is_none() || s.metadata.uid.as_deref() == round)
+        .collect()
+}
+
+/// The ack error of a round an exiting agent ends.
+const AGENT_STOPPED: &str = "the agent stopped mid round";
+
+/// A round that must be over before `volume` may resume: IO resumed while
+/// another node may still take its copy would make the copies differ.
+#[derive(Debug)]
+pub struct RoundToFail {
+    pub volume: String,
+    /// Each failed ack, with the resourceVersion it was decided on: a round
+    /// that moved on meanwhile must refuse it.
+    pub acks: Vec<(StatusWrite, Option<String>)>,
 }
 
 fn rebuilding(s: &Snapshot) -> bool {
@@ -1792,12 +1816,19 @@ impl Reconciler {
     /// deadline.
     pub(super) async fn freeze(&mut self, vol: &Volume, snaps: &[&Snapshot]) -> Vec<StatusWrite> {
         let name = vol.name_any();
-        if vol.spec.replicas < 2 || !self.drbd_available() {
+        if vol.spec.replicas < 2 {
             return Vec::new();
         }
         // Leaving or deleted: down resumes first.
         let staying = vol.metadata.deletion_timestamp.is_none() && self.my_replica(vol).is_some();
-        if !staying || !self.suspended(&name) {
+        let frozen = if self.drbd_available() {
+            staying && self.suspended(&name)
+        } else {
+            // A lost event stream must not outlast the deadline: go by this
+            // run's own suspends, a second resume-io does nothing.
+            self.freezes.contains_key(&name)
+        };
+        if !frozen {
             self.freezes.remove(&name);
             return Vec::new();
         }
@@ -1807,12 +1838,7 @@ impl Reconciler {
             round: None,
         });
         let (since, round) = (freeze.since, freeze.round.clone());
-        let holding: Vec<&Snapshot> = snaps
-            .iter()
-            .copied()
-            .filter(|s| s.is_of(vol) && holds_freeze(s))
-            .filter(|s| round.is_none() || s.metadata.uid == round)
-            .collect();
+        let holding = holding(vol, snaps, round.as_deref());
         let after = model::snapshot::RESUME_AFTER;
         if !holding.is_empty() && now.duration_since(since) < after {
             return Vec::new();
@@ -1828,11 +1854,9 @@ impl Reconciler {
                 "snapshot round still running at this node's deadline: resuming"
             );
         }
-        if let Err(e) = self.drbd_cmd(&argv::resume_io(&name), DRBD_TIMEOUT).await {
-            tracing::warn!(volume = name, error = %e, "resume-io failed");
+        if !self.resume(&name).await {
             return Vec::new();
         }
-        self.freezes.remove(&name);
         let error = format!("IO resumed here {} s after its suspend", after.as_secs());
         holding
             .into_iter()
@@ -1857,6 +1881,94 @@ impl Reconciler {
                 })
             })
             .collect()
+    }
+
+    /// Resumes IO of `volume`; false when that failed and it stays frozen.
+    pub async fn resume(&mut self, volume: &str) -> bool {
+        if let Err(e) = self.drbd_cmd(&argv::resume_io(volume), DRBD_TIMEOUT).await {
+            tracing::warn!(volume, error = %e, "resume-io failed");
+            return false;
+        }
+        self.freezes.remove(volume);
+        true
+    }
+
+    /// Volumes whose IO this agent still holds suspended.
+    pub fn frozen(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.freezes.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// For an agent about to exit, which no pass follows: resumes every
+    /// volume no round needs frozen any more, and returns the rounds to
+    /// fail before the others may resume. A copy already acked keeps its
+    /// round, so its volume stays frozen until `give_up`.
+    ///
+    /// By `freezes`, not the tracker: it may not show the last suspend yet.
+    pub async fn thaw(
+        &mut self,
+        volumes: &[Arc<Volume>],
+        snapshots: &[Arc<Snapshot>],
+        give_up: bool,
+    ) -> Vec<RoundToFail> {
+        let snaps: Vec<&Snapshot> = snapshots.iter().map(AsRef::as_ref).collect();
+        let mut rounds = Vec::new();
+        for name in self.frozen() {
+            let Some(freeze) = self.freezes.get(&name).cloned() else {
+                continue;
+            };
+            let expired = freeze.since.elapsed() >= model::snapshot::RESUME_AFTER;
+            let holding = volumes
+                .iter()
+                .find(|v| v.name_any() == name)
+                .map_or_default(|v| holding(v, &snaps, freeze.round.as_deref()));
+            let unfailed: Vec<&Snapshot> = holding
+                .into_iter()
+                .filter(|s| !(in_round(s) && self.my_ack(s).is_some_and(|a| !a.ok)))
+                .collect();
+            if expired || unfailed.is_empty() {
+                tracing::info!(volume = name, "resuming IO before the agent exits");
+                self.resume(&name).await;
+                continue;
+            }
+            let taken = |s: &Snapshot| {
+                self.my_ack(s)
+                    .is_some_and(|a| a.phase == SnapshotPhase::Taking && a.ok)
+            };
+            // Without its status a round cannot be failed.
+            if !unfailed.iter().all(|s| in_round(s))
+                || (!give_up && unfailed.iter().any(|s| taken(s)))
+            {
+                continue;
+            }
+            rounds.push(RoundToFail {
+                volume: name,
+                acks: unfailed
+                    .iter()
+                    .filter_map(|s| {
+                        let ack = super::ack(
+                            &self.node,
+                            s.status.as_ref()?.phase?,
+                            super::Taken::of(self.my_ack(s)),
+                            Err(AGENT_STOPPED.to_owned()),
+                        );
+                        Some((
+                            StatusWrite::Snapshot {
+                                name: s.name_any(),
+                                ack,
+                            },
+                            s.metadata.resource_version.clone(),
+                        ))
+                    })
+                    .collect(),
+            });
+        }
+        rounds
+    }
+
+    fn my_ack<'a>(&self, s: &'a Snapshot) -> Option<&'a SnapshotAck> {
+        s.status.as_ref()?.acks.iter().find(|a| a.node == self.node)
     }
 
     /// The next resume deadline still ahead, for the reconcile loop's timer.
