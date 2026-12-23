@@ -39,6 +39,16 @@ impl Write for Captured {
 /// Captures this thread's events until the guard drops; a current-thread
 /// runtime keeps every await of the test on it.
 pub(crate) fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+    // While one subscriber exists, tracing asks only the thread that first
+    // hits a log line whether anyone wants it, and keeps the answer: another
+    // test's thread would switch the line off for this one.
+    static FALLBACK: std::sync::Once = std::sync::Once::new();
+    FALLBACK.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .with_max_level(tracing::Level::DEBUG)
+            .try_init();
+    });
     let c = Captured::default();
     let w = c.clone();
     let sub = tracing_subscriber::fmt()
