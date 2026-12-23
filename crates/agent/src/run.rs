@@ -95,6 +95,8 @@ async fn clients() -> Result<(Client, Client), Error> {
     let mut writes = config;
     writes.connect_timeout = Some(CONNECT_TIMEOUT);
     writes.read_timeout = Some(READ_TIMEOUT);
+    // retry.rs bounds the retries; kube's own would run for minutes below it.
+    writes.default_retry = false;
     Ok((Client::try_from(writes)?, watch))
 }
 

@@ -13,6 +13,9 @@ use tracing::{debug, info, warn};
 use crate::Error;
 
 const RENEW: Duration = Duration::from_secs(LEASE_RENEW_SECS);
+/// Wait after a failed renewal: a full period would reach the deadline
+/// and turn one lost request into a lost Lease.
+const RETRY: Duration = Duration::from_secs(2);
 /// Bound of one Lease API call, so a hung connection cannot stall renewal.
 const CALL: Duration = Duration::from_secs(5);
 /// The holder steps down well before contenders see the Lease expire
@@ -162,19 +165,26 @@ where
     Fut: Future<Output = Result<bool, LeaseError>>,
 {
     let mut last_ok = tokio::time::Instant::now();
+    let mut wait = period;
     loop {
         let attempt = async {
-            tokio::time::sleep(period).await;
+            tokio::time::sleep(wait).await;
             renew().await
         };
         tokio::select! {
             r = attempt => match r {
-                Ok(true) => last_ok = tokio::time::Instant::now(),
+                Ok(true) => {
+                    last_ok = tokio::time::Instant::now();
+                    wait = period;
+                }
                 Ok(false) => {
                     warn!("lease taken by another controller");
                     return Error::LostLease(CONTROLLER_LEASE_NAME.to_owned());
                 }
-                Err(e) => warn!(error = %e, "lease renewal failed"),
+                Err(e) => {
+                    warn!(error = %e, "lease renewal failed");
+                    wait = RETRY;
+                }
             },
             () = tokio::time::sleep_until(last_ok + deadline) => {
                 warn!("no lease renewal within the deadline; stepping down");
@@ -288,6 +298,20 @@ mod tests {
         assert_eq!(
             steps_down_at(|n| (n <= 2).then_some(true)).await,
             Duration::from_secs(40)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_failed_renewal_keeps_the_lease() {
+        // Fails at 10 s, renews at 12 s, then hangs: 20 s after the renewal.
+        assert_eq!(
+            steps_down_at(|n| match n {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            })
+            .await,
+            Duration::from_secs(32)
         );
     }
 }
