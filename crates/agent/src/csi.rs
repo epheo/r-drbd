@@ -579,8 +579,9 @@ impl Inner {
         }
     }
 
-    /// MAJ:MIN of what is mounted exactly at `path`; findmnt exits 1 when
-    /// nothing is.
+    /// MAJ:MIN of what is mounted exactly at `path`; findmnt exits 1 without
+    /// a word when nothing is. A failure taken for that would skip an
+    /// umount for good: the kubelet does not repeat an unstage that worked.
     async fn mount_of(&self, path: &str) -> Result<Option<String>, Status> {
         let cmd = argv(&["findmnt", "-n", "-o", "MAJ:MIN", "--mountpoint", path]);
         let out = run_any(self.exec(), &cmd, DEFAULT_TIMEOUT)
@@ -588,7 +589,7 @@ impl Inner {
             .map_err(|e| internal(&e))?;
         match out.exit_code {
             Some(0) => Ok(Some(out.stdout.trim().to_owned())),
-            Some(1) => Ok(None),
+            Some(1) if out.stderr.trim().is_empty() => Ok(None),
             _ => Err(internal(&failure(&cmd, &out))),
         }
     }
@@ -686,7 +687,7 @@ impl Inner {
             .already_staged(volume, staging, &req.publish_context)
             .await?
         {
-            return Ok(());
+            return self.grow_fs(volume, staging, fs, &mount.mount_flags).await;
         }
         let dev = self.device(volume, &req.publish_context).await?;
         create_dir_all(staging).await?;
@@ -760,14 +761,32 @@ impl Inner {
         cmd.push(dev);
         cmd.push(staging.to_owned());
         self.run(&cmd).await?;
-        if fs == DEFAULT_FS {
-            // A restore or a re-created PVC can be larger than its file
-            // system, and the kubelet calls NodeExpand only on a PVC resize.
-            if let Err(e) = self.run(&argv(&["xfs_growfs", staging])).await {
-                tracing::warn!(volume, staging, error = %e.message(), "xfs_growfs after mount failed; NodeExpand can retry");
-            }
+        self.grow_fs(volume, staging, fs, &mount.mount_flags).await
+    }
+
+    /// A restore or a re-created PVC can be larger than its file system, and
+    /// the kubelet calls NodeExpand only on a PVC resize: a stage that hid a
+    /// failure would leave it small. A read-only mount can never grow.
+    async fn grow_fs(
+        &self,
+        volume: &str,
+        staging: &str,
+        fs: &str,
+        flags: &[String],
+    ) -> Result<(), Status> {
+        let read_only = flags.iter().any(|f| f.split(',').any(|o| o == "ro"));
+        if fs != DEFAULT_FS || read_only {
+            return Ok(());
         }
-        Ok(())
+        self.run(&argv(&["xfs_growfs", staging]))
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                Status::unavailable(format!(
+                    "file system of {volume} not grown to its device: {}",
+                    e.message()
+                ))
+            })
     }
 
     /// The label marks the format unfinished until it is cleared; a stage
@@ -800,45 +819,54 @@ impl Inner {
         let Some(mounted) = self.mount_of(staging).await? else {
             return Ok(false);
         };
+        let mut ours = false;
         if let Ok(dev) = self.device_path(volume, publish_context)
             && tokio::fs::try_exists(&dev).await.unwrap_or(false)
-            && dev_majmin(&dev).await? != mounted
         {
-            return Err(Status::already_exists(format!(
-                "{staging} has another device mounted ({mounted})"
+            ours = dev_majmin(&dev).await? == mounted;
+            if !ours {
+                return Err(Status::already_exists(format!(
+                    "{staging} has another device mounted ({mounted})"
+                )));
+            }
+        }
+        if self.stage_done(volume).await? {
+            return Ok(true);
+        }
+        if !ours {
+            return Err(Status::failed_precondition(format!(
+                "restored volume mounted without its marker; unmount {staging} to retry"
             )));
         }
-        self.require_restored_marker(volume, staging).await?;
-        Ok(true)
+        // Left by a log replay cut short. No pod uses it: a publish needs a
+        // stage that succeeded.
+        tracing::warn!(volume, staging, "unmounting a restore's unfinished stage");
+        self.run(&argv(&["umount", staging])).await?;
+        Ok(false)
     }
 
     /// A restored volume is staged only once its new UUID and marker are
-    /// done; a mount without the marker is a stage cut short (or made by
-    /// hand) and must not pass for success.
-    async fn require_restored_marker(&self, volume: &str, staging: &str) -> Result<(), Status> {
+    /// done: a mount without the marker must not pass for success.
+    async fn stage_done(&self, volume: &str) -> Result<bool, Status> {
         let Some(facts) = self.volumes.facts(volume) else {
-            return Ok(());
+            return Ok(true);
         };
         if !facts.restored || facts.file_system.is_some() || self.was_marked(volume) {
-            return Ok(());
+            return Ok(true);
         }
         let live = self
             .marker
             .read_live(volume)
             .await
             .map_err(|e| Status::unavailable(format!("read fileSystem of {volume}: {e}")))?;
-        if live.is_some() {
-            return Ok(());
-        }
-        Err(Status::failed_precondition(format!(
-            "restored volume mounted without its marker; unmount {staging} to retry"
-        )))
+        Ok(live.is_some())
     }
 
     /// A thin-snapshot clone keeps its source's XFS UUID, and the kernel
     /// refuses a second mount of one UUID on a node. Before the marker:
     /// mount with nouuid once to replay the log (xfs_admin refuses a dirty
-    /// log), unmount, give it a fresh UUID. Any failure leaves it unmounted.
+    /// log), unmount, give it a fresh UUID. A mount left behind goes on the
+    /// next stage.
     async fn new_xfs_uuid(&self, dev: &str, staging: &str) -> Result<(), Status> {
         self.run(&argv(&["mount", "-t", "xfs", "-o", "nouuid", dev, staging]))
             .await?;

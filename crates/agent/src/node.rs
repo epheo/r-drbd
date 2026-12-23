@@ -15,7 +15,7 @@ use kube::{Api, Client};
 use model::keys;
 use serde_json::json;
 
-use crate::exec::{DEFAULT_TIMEOUT, argv, run_any};
+use crate::exec::{CmdError, DEFAULT_TIMEOUT, argv, run_any};
 use crate::{Exec, ExecError, ExecMode, Output};
 
 /// Version strings (`X.Y.Z` as the tool prints it) found at startup;
@@ -313,19 +313,22 @@ pub async fn module_loaded(exec: &dyn Exec) -> bool {
     }
 }
 
-/// An agent started without the module keeps looking, and a Node Event
-/// says why replication is off. Returns once the module is loaded: the
-/// caller restarts the agent, whose DRBD side is fixed at start.
+/// An agent started without DRBD keeps looking, and a Node Event says why
+/// replication is off, unless the first look finds it: the probe at start
+/// had failed. Returns once the module is loaded: the caller restarts the
+/// agent, whose DRBD side is fixed at start.
 pub async fn watch_for_module(exec: &dyn Exec, events: &dyn NodeEvents, every: Duration) {
-    tracing::warn!("{MODULE_MISSING}");
-    events.warn("DrbdModuleMissing", MODULE_MISSING).await;
+    let mut told = false;
     loop {
         tokio::time::sleep(every).await;
         if module_loaded(exec).await {
-            tracing::warn!(
-                "DRBD module loaded after start: restarting to serve replicated volumes"
-            );
+            tracing::warn!("DRBD answers after start: restarting to serve replicated volumes");
             return;
+        }
+        if !told {
+            tracing::warn!("{MODULE_MISSING}");
+            events.warn("DrbdModuleMissing", MODULE_MISSING).await;
+            told = true;
         }
     }
 }
@@ -401,10 +404,18 @@ pub async fn probe(exec: &dyn Exec) -> Tools {
             tools.drbd_utils = drbdadm_field(&out.stdout, "DRBDADM_VERSION");
             tools.drbd_kernel = drbdadm_field(&out.stdout, "DRBD_KERNEL_VERSION");
         }
-        Err(e) => tracing::info!(error = %e, "drbd-utils not found"),
+        Err(e) => tracing::warn!(error = %e, "drbdadm did not answer"),
     }
     if tools.drbd_utils.is_some() {
-        tools.drbd_features = probe_features(exec).await;
+        match probe_features(exec).await {
+            Ok(f) => tools.drbd_features = f,
+            // Not an absent feature: resource files would miss options until
+            // the next restart. As without the module, asked again soon.
+            Err(e) => {
+                tracing::warn!(error = %e, "drbdsetup help failed: starting without DRBD");
+                tools.drbd_kernel = None;
+            }
+        }
         tools.secondary_force = probe_secondary_force(exec).await;
     }
     tracing::info!(?tools, "tool probe");
@@ -443,16 +454,14 @@ async fn probe_secondary_force(exec: &dyn Exec) -> Option<&'static str> {
 
 /// Reads the usage text of the drbdsetup commands that own each optional
 /// setting: what the installed tools accept, not what a version implies.
-async fn probe_features(exec: &dyn Exec) -> Features {
+async fn probe_features(exec: &dyn Exec) -> Result<Features, CmdError> {
     let mut texts: [String; 3] = Default::default();
     for (text, (command, _)) in texts.iter_mut().zip(crate::drbd::FEATURE_PROBES) {
-        match run_any(exec, &crate::drbd::argv::help(command), DEFAULT_TIMEOUT).await {
-            // drbdsetup help exits non-zero on some versions; the text decides.
-            Ok(out) => *text = format!("{}{}", out.stdout, out.stderr),
-            Err(e) => tracing::warn!(command, error = %e, "drbdsetup help failed"),
-        }
+        // drbdsetup help exits non-zero on some versions; the text decides.
+        let out = run_any(exec, &crate::drbd::argv::help(command), DEFAULT_TIMEOUT).await?;
+        *text = format!("{}{}", out.stdout, out.stderr);
     }
-    crate::drbd::features([&texts[0], &texts[1], &texts[2]])
+    Ok(crate::drbd::features([&texts[0], &texts[1], &texts[2]]))
 }
 
 /// Server-side apply of the r-drbd.io annotations this agent owns; a tool
@@ -565,8 +574,7 @@ fn exec_bound(mode: ExecMode) -> Duration {
     match mode {
         // A grandchild holding the pipes adds up to term + kill after an exit.
         ExecMode::Timeout { wait, term, kill } => wait + term + kill,
-        ExecMode::Finish { wait } | ExecMode::IoProgress { wait } => wait,
-        ExecMode::Daemon => Duration::ZERO,
+        ExecMode::Finish { wait } => wait,
     }
 }
 
@@ -816,12 +824,38 @@ mod tests {
         let x = ScriptedExec::new();
         let version = argv(&["drbdadm", "--version"]);
         x.expect(version.clone(), ok(NO_MODULE))
-            .expect(version, ok(DRBDADM));
+            .expect(version.clone(), ok(NO_MODULE))
+            .expect(version.clone(), ok(DRBDADM));
         let ev = Recorded::default();
         watch_for_module(&x, &ev, MODULE_RECHECK).await;
         x.assert_done();
         assert_eq!(ev.reasons(), ["DrbdModuleMissing"]);
         assert_eq!(ev.0.lock().unwrap()[0].1, MODULE_MISSING);
+
+        // Only the probe at start had failed.
+        x.expect(version, ok(DRBDADM));
+        let ev = Recorded::default();
+        watch_for_module(&x, &ev, MODULE_RECHECK).await;
+        x.assert_done();
+        assert_eq!(ev.reasons(), [] as [String; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_feature_probe_is_not_an_absent_feature() {
+        let x = ScriptedExec::new();
+        x.expect_s(&["lvm", "version"], ok("  LVM version:     2.03.41(2)\n"))
+            .expect_s(&["drbdadm", "--version"], ok(DRBDADM))
+            .expect_s(
+                &["drbdsetup", "help", "peer-device-options"],
+                Err("no memory".into()),
+            )
+            .expect_s(
+                &["drbdsetup", "secondary", "--help"],
+                ok("USAGE: drbdsetup secondary {resource}\n    [--force={yes|no}]\n"),
+            );
+        let tools = probe(&x).await;
+        x.assert_done();
+        assert_eq!(tools.drbd(), None);
     }
 
     #[tokio::test]

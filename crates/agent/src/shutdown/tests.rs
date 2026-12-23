@@ -224,7 +224,7 @@ fn owned_missing_dir_is_empty() -> bool {
 fn bounds_fit_the_critical_pod_window() {
     let total = |m: ExecMode| match m {
         ExecMode::Timeout { wait, term, kill } => wait + term + kill,
-        _ => panic!("bounded mode expected"),
+        ExecMode::Finish { .. } => panic!("bounded mode expected"),
     };
     assert!(total(PROBE_MODE) < DETECT_BOUND);
     assert!(total(DEMOTE_MODE) <= DEMOTE_BOUND);

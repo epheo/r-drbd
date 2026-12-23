@@ -156,13 +156,6 @@ impl Exec for TokioExec {
         match mode {
             ExecMode::Timeout { wait, term, kill } => cmd.supervise(wait, term, kill).await,
             ExecMode::Finish { wait } => self.finish(cmd, wait).await,
-            _ => Err(ExecError::Spawn(
-                argv[0].clone(),
-                std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    format!("exec mode {mode:?} is not implemented yet"),
-                ),
-            )),
         }
     }
 }
@@ -691,13 +684,5 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!gone.exists());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn unsupported_modes() {
-        let r = TokioExec::default()
-            .run(&argv(&["true"]), ExecMode::Daemon)
-            .await;
-        assert!(matches!(r, Err(ExecError::Spawn(..))));
     }
 }

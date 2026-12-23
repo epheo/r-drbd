@@ -308,7 +308,7 @@ async fn probe_tools(
         node::disable_dead_helper(exec.as_ref(), Path::new(node::HOST_ROOT)).await;
     }
     let restart = Arc::new(tokio::sync::Notify::new());
-    if tools.drbd_utils.is_some() && tools.drbd_kernel.is_none() {
+    if tools.drbd().is_none() {
         let (exec, restart) = (exec.clone(), restart.clone());
         let events = node::KubeNodeEvents {
             client: client.clone(),
