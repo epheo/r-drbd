@@ -11,23 +11,9 @@ use model::keys::{FINALIZER_POOL, MINOR_RANGE, PORT_RANGE};
 use model::{Pool, Role, Snapshot, SnapshotPhase, Volume, VolumePhase};
 use serde_json::json;
 use support::{
-    Env, FakeAgent, GIB, Running, create_snapshot, create_volume, get_pool, get_snapshot,
-    get_volume, node, phase_of, pool, ready_reason, snap_phase, snapshot_where, volume_spec,
-    volume_where,
+    Env, FakeAgent, GIB, create_snapshot, create_volume, get_pool, get_snapshot, get_volume, node,
+    phase_of, pool, ready_reason, setup, snap_phase, snapshot_where, volume_spec, volume_where,
 };
-
-async fn setup(
-    assets: &std::path::Path,
-    cfg: impl FnOnce(&mut controller::Config),
-) -> (Env, Client, Running) {
-    support::init_tracing();
-    let env = Env::start(assets).await;
-    let client = env.client().await;
-    let mut c = support::config(&env, "ctl");
-    cfg(&mut c);
-    let running = support::spawn(env.clients().await, c);
-    (env, client, running)
-}
 
 async fn delete_volume(client: &Client, name: &str) {
     Api::<Volume>::all(client.clone())
@@ -49,7 +35,7 @@ async fn ready_local(client: &Client, agent: &FakeAgent, name: &str, size: u64) 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quiet_volume_gets_no_status_patch() {
     let assets = require_envtest!();
-    let (env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -80,7 +66,7 @@ async fn quiet_volume_gets_no_status_patch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pool_finalizer_and_volumes() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let p = support::eventually(Duration::from_secs(20), || async {
@@ -134,7 +120,7 @@ async fn pool_finalizer_and_volumes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn placement_and_allocation() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     for n in ["n1", "n2", "n3"] {
         node(&client, n, true).await;
     }
@@ -226,7 +212,7 @@ async fn placement_and_allocation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn insufficient_then_placed() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     create_volume(&client, "v-slow", volume_spec(GIB, 1, "slow")).await;
@@ -267,7 +253,7 @@ async fn insufficient_then_placed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_name_fails() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     // A valid Kubernetes name, one byte past the LV name bound.
@@ -287,7 +273,7 @@ async fn invalid_name_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volume_lifecycle() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -378,7 +364,7 @@ async fn volume_lifecycle() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_blocked_by_stale_generation() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -414,7 +400,7 @@ async fn delete_blocked_by_stale_generation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn volume_lv_name_too_long_for_its_vg_fails_at_placement() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     let vg = "g".repeat(90);
     support::pool_with_vg(&client, "p1", "n1", "fast", 50 * GIB, &vg).await;
@@ -429,7 +415,7 @@ async fn volume_lv_name_too_long_for_its_vg_fails_at_placement() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_lv_name_too_long_fails_before_any_round() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 50 * GIB).await;
     // Valid names, but every dash doubles in the device-mapper name.
@@ -453,7 +439,7 @@ async fn snapshot_lv_name_too_long_fails_before_any_round() {
 #[allow(clippy::too_many_lines)]
 async fn snapshot_local_and_restore() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     node(&client, "n2", true).await;
     pool(&client, "p1", "n1", "fast", 50 * GIB).await;
@@ -597,7 +583,7 @@ async fn snapshot_local_and_restore() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_replicated_rounds() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     for n in ["n1", "n2", "n3"] {
         node(&client, n, true).await;
     }
@@ -699,7 +685,7 @@ async fn snapshot_replicated_rounds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn holder_digests_write_copies_identical() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     for n in ["n1", "n2", "n3"] {
         node(&client, n, true).await;
     }
@@ -777,7 +763,7 @@ async fn holder_digests_write_copies_identical() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_snapshots_of_one_volume_never_overlap() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     for n in ["n1", "n2", "n3"] {
         node(&client, n, true).await;
     }
@@ -828,7 +814,7 @@ async fn two_snapshots_of_one_volume_never_overlap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_ack_failure() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -873,7 +859,7 @@ async fn snapshot_ack_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_snapshot_is_deleted_an_hour_later() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -927,7 +913,8 @@ async fn a_failed_snapshot_is_deleted_an_hour_later() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_take_timeout() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |c| c.take_timeout = Duration::from_secs(2)).await;
+    let (_env, client, _cfg, _ctl) =
+        setup(&assets, |c| c.take_timeout = Duration::from_secs(2)).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -955,7 +942,7 @@ async fn snapshot_waits_for_volume() {
     use futures::{StreamExt, TryStreamExt};
     use kube::api::{ListParams, WatchEvent, WatchParams};
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let api: Api<Snapshot> = Api::all(client.clone());
     let from = api.list(&ListParams::default()).await.unwrap().metadata;
     let mut versions = api
@@ -995,7 +982,7 @@ async fn snapshot_waits_for_volume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_of_another_volume_uid_never_starts() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -1022,7 +1009,7 @@ async fn snapshot_of_another_volume_uid_never_starts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assignment_write_conflict() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     // No pool of this tier: the controller leaves the volume unassigned.
     create_volume(&client, "racy", volume_spec(GIB, 1, "none")).await;
@@ -1117,7 +1104,7 @@ async fn take_bound_survives_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_deleted_mid_taking() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -1150,7 +1137,7 @@ async fn snapshot_deleted_mid_taking() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pool_held_by_snapshot() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -1209,7 +1196,7 @@ async fn pool_held_by_snapshot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_not_ready_degrades() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     node(&client, "n1", true).await;
     pool(&client, "p1", "n1", "fast", 100 * GIB).await;
     let agent = FakeAgent::new(&client, "n1");
@@ -1227,7 +1214,7 @@ async fn node_not_ready_degrades() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn controller_owns_no_agent_fields() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     for n in ["n1", "n2", "n3"] {
         node(&client, n, true).await;
     }
@@ -1349,7 +1336,7 @@ async fn taking_without_start_gets_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pool_policy_defaults_from_the_api_server() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let ar = kube::api::ApiResource::erase::<Pool>(&());
     let api: Api<kube::api::DynamicObject> = Api::all_with(client.clone(), &ar);
     let obj: kube::api::DynamicObject = serde_json::from_value(json!({
@@ -1370,7 +1357,7 @@ async fn pool_policy_defaults_from_the_api_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pool_delete_policy_waits_for_released() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets, |_| {}).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let ar = kube::api::ApiResource::erase::<Pool>(&());
     let dynamic: Api<kube::api::DynamicObject> = Api::all_with(client.clone(), &ar);
     for name in ["del", "ret"] {

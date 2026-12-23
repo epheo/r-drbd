@@ -13,17 +13,9 @@ use kube::{Api, Client};
 use model::{Snapshot, SnapshotPhase, VolumePhase};
 use serde_json::json;
 use support::{
-    Env, FakeAgent, GIB, Running, create_snapshot, create_volume, get_snapshot, node, phase_of,
-    pool, snap_phase, snapshot_where, volume_spec, volume_where,
+    Env, FakeAgent, GIB, create_snapshot, create_volume, events_of, get_snapshot, node, phase_of,
+    pool, setup, snap_phase, snapshot_where, volume_spec, volume_where,
 };
-
-async fn setup(assets: &std::path::Path) -> (Env, Client, Running) {
-    support::init_tracing();
-    let env = Env::start(assets).await;
-    let client = env.client().await;
-    let running = support::spawn(env.clients().await, support::config(&env, "ctl"));
-    (env, client, running)
-}
 
 /// n1, n2 and n3, each with a Pool; their agents run.
 async fn cluster(client: &Client) -> Vec<FakeAgent> {
@@ -117,23 +109,10 @@ fn round_seen(phases: &[Option<SnapshotPhase>]) -> bool {
     })
 }
 
-async fn events_of(client: &Client, reason: &str) -> Vec<Event> {
-    Api::<Event>::namespaced(client.clone(), "default")
-        .list(&ListParams::default())
-        .await
-        .expect("list events")
-        .items
-        .into_iter()
-        .filter(|e| {
-            e.reason.as_deref() == Some(reason) && e.involved_object.name.as_deref() == Some("snap")
-        })
-        .collect()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_status_comes_back_from_the_copies() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let _auto: Vec<_> = cluster(&client)
         .await
         .into_iter()
@@ -190,7 +169,7 @@ async fn a_lost_status_comes_back_from_the_copies() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_node_holds_the_discovery() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let agents = cluster(&client).await;
     let auto: Vec<_> = agents.iter().cloned().map(FakeAgent::spawn_auto).collect();
     ready_snapshot(&client).await;
@@ -225,7 +204,11 @@ async fn a_silent_node_holds_the_discovery() {
     .await;
     assert_eq!(snap_phase(&s), Some(SnapshotPhase::Discovering));
     support::eventually(Duration::from_secs(10), || async {
-        (events_of(&client, "ImageDiscoveryIncomplete").await.len() == 1).then_some(())
+        (events_of(&client, "snap", "ImageDiscoveryIncomplete")
+            .await
+            .len()
+            == 1)
+            .then_some(())
     })
     .await;
 
@@ -235,7 +218,9 @@ async fn a_silent_node_holds_the_discovery() {
     let s = get_snapshot(&client, "snap").await.unwrap();
     assert_eq!(snap_phase(&s), Some(SnapshotPhase::Discovering));
     assert_eq!(
-        events_of(&client, "ImageDiscoveryIncomplete").await.len(),
+        events_of(&client, "snap", "ImageDiscoveryIncomplete")
+            .await
+            .len(),
         1
     );
 
@@ -285,7 +270,7 @@ async fn a_silent_node_holds_the_discovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pool_goes_once_its_node_answered() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let agents = cluster(&client).await;
     let auto: Vec<_> = agents.iter().cloned().map(FakeAgent::spawn_auto).collect();
     ready_snapshot(&client).await;
@@ -340,7 +325,7 @@ async fn a_pool_goes_once_its_node_answered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_copy_left_ends_lost_never_in_a_round() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let agents = cluster(&client).await;
     let _auto: Vec<_> = agents.iter().cloned().map(FakeAgent::spawn_auto).collect();
     ready_snapshot(&client).await;
@@ -358,7 +343,7 @@ async fn no_copy_left_ends_lost_never_in_a_round() {
         Some("SnapshotLost")
     );
     support::eventually(Duration::from_secs(10), || async {
-        (events_of(&client, "ImageLost").await.len() == 1).then_some(())
+        (events_of(&client, "snap", "ImageLost").await.len() == 1).then_some(())
     })
     .await;
     // The not-found answers go; a Lost Snapshot stays as it is.
@@ -393,7 +378,7 @@ async fn no_copy_left_ends_lost_never_in_a_round() {
     assert_eq!(snap_phase(&s), Some(SnapshotPhase::Lost));
     assert_eq!(holders(&s).len(), 2, "the copies stay");
     support::eventually(Duration::from_secs(10), || async {
-        (events_of(&client, "ImageLost").await.len() == 2).then_some(())
+        (events_of(&client, "snap", "ImageLost").await.len() == 2).then_some(())
     })
     .await;
 
@@ -414,7 +399,7 @@ async fn no_copy_left_ends_lost_never_in_a_round() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleting_snapshot_finishes_its_discovery_first() {
     let assets = require_envtest!();
-    let (_env, client, _ctl) = setup(&assets).await;
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let agents = cluster(&client).await;
     let auto: Vec<_> = agents.iter().cloned().map(FakeAgent::spawn_auto).collect();
     ready_snapshot(&client).await;
@@ -500,7 +485,7 @@ async fn a_fresh_discovery_holds_rounds_and_resizes_of_its_volume() {
     use csi::tonic::{Code, Request};
     use csi::v1::controller_server::Controller;
     let assets = require_envtest!();
-    let (env, client, _ctl) = setup(&assets).await;
+    let (env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let _auto: Vec<_> = cluster(&client)
         .await
         .into_iter()
@@ -525,14 +510,7 @@ async fn a_fresh_discovery_holds_rounds_and_resizes_of_its_volume() {
     })
     .await;
     assert_eq!(snap_phase(&held), Some(SnapshotPhase::Pending));
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, support::config(&env, "ctl"));
+    let (svc, _) = support::csi_service(&client, support::config(&env, "ctl")).await;
     let expand = || csi::v1::ControllerExpandVolumeRequest {
         volume_id: "src".into(),
         capacity_range: Some(csi::v1::CapacityRange {
@@ -626,15 +604,8 @@ async fn csi_and_placement_wait_on_a_discovery_and_refuse_a_lost_image() {
     let _ctl = support::spawn(env.clients().await, cfg.clone());
     let agents = cluster(&client).await;
     let auto: Vec<_> = agents.iter().cloned().map(FakeAgent::spawn_auto).collect();
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
     cfg.ready_timeout = Duration::from_secs(3);
-    let svc = controller::csi::Csi::new(client.clone(), stores, cfg);
+    let (svc, _) = support::csi_service(&client, cfg).await;
     let snap = ready_snapshot(&client).await;
     let take = || csi::v1::CreateSnapshotRequest {
         name: "snap".into(),
@@ -698,7 +669,7 @@ async fn a_snapshot_taken_before_tags_is_refused_as_an_image() {
     use csi::tonic::{Code, Request};
     use csi::v1::controller_server::Controller;
     let assets = require_envtest!();
-    let (env, client, _ctl) = setup(&assets).await;
+    let (env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
     let agents = cluster(&client).await;
     let auto: Vec<_> = agents.iter().cloned().map(FakeAgent::spawn_auto).collect();
     let snap = ready_snapshot(&client).await;
@@ -715,14 +686,7 @@ async fn a_snapshot_taken_before_tags_is_refused_as_an_image() {
         agent.apply_ack("snap", &untagged).await;
     }
     snapshot_where(&client, "snap", |s| holders(s).is_empty()).await;
-    let (stores, watchers) = controller::store::start(
-        client.clone(),
-        support::NAMESPACE,
-        controller::store::LEASE_STALE,
-    );
-    let _watchers = tokio::spawn(watchers);
-    stores.wait_ready().await.unwrap();
-    let svc = controller::csi::Csi::new(client.clone(), stores, support::config(&env, "ctl"));
+    let (svc, _) = support::csi_service(&client, support::config(&env, "ctl")).await;
     let e = svc
         .create_volume(Request::new(restore_request("refused")))
         .await

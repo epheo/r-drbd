@@ -11,7 +11,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use k8s_openapi::api::coordination::v1::Lease;
-use k8s_openapi::api::core::v1::{Namespace, Node};
+use k8s_openapi::api::core::v1::{Event, Namespace, Node};
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use kube::api::{DeleteParams, ListParams, ObjectMeta, Patch, PatchParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
@@ -416,6 +416,48 @@ pub fn config(env: &Env, identity: &str) -> controller::Config {
     // Most tests fail rounds back to back; the backoff tests set it.
     cfg.round_backoff = Duration::ZERO;
     cfg
+}
+
+/// An API server with the controller running on it; `tweak` changes its
+/// config first.
+pub async fn setup(
+    assets: &Path,
+    tweak: impl FnOnce(&mut controller::Config),
+) -> (Env, Client, controller::Config, Running) {
+    init_tracing();
+    let env = Env::start(assets).await;
+    let client = env.client().await;
+    let mut cfg = config(&env, "ctl");
+    tweak(&mut cfg);
+    let running = spawn(env.clients().await, cfg.clone());
+    (env, client, cfg, running)
+}
+
+/// The CSI controller service on watched stores of its own.
+pub async fn csi_service(
+    client: &Client,
+    cfg: controller::Config,
+) -> (controller::csi::Csi, controller::store::Stores) {
+    let (stores, watchers) =
+        controller::store::start(client.clone(), NAMESPACE, controller::store::LEASE_STALE);
+    tokio::spawn(watchers);
+    stores.wait_ready().await.unwrap();
+    let svc = controller::csi::Csi::new(client.clone(), stores.clone(), cfg);
+    (svc, stores)
+}
+
+/// The Events with `reason` on the object `name`.
+pub async fn events_of(client: &Client, name: &str, reason: &str) -> Vec<Event> {
+    Api::<Event>::namespaced(client.clone(), "default")
+        .list(&ListParams::default())
+        .await
+        .expect("list events")
+        .items
+        .into_iter()
+        .filter(|e| {
+            e.reason.as_deref() == Some(reason) && e.involved_object.name.as_deref() == Some(name)
+        })
+        .collect()
 }
 
 pub fn spawn(clients: controller::Clients, cfg: controller::Config) -> Running {
