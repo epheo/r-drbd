@@ -8,10 +8,16 @@ images:
   - name: ghcr.io/epheo/r-drbd
     newName: localhost/r-drbd
     newTag: ci
+# The provisioner publishes a new Pool's capacity on its next poll, and the
+# first volume waits for it. The agents all start at once here, so the
+# rollout has nothing to hold back.
 patches:
   - target: {kind: Deployment, name: r-drbd-controller}
     patch: |
       - {op: replace, path: /spec/template/spec/containers/0/imagePullPolicy, value: Never}
+      - {op: test, path: /spec/template/spec/containers/1/args/8, value: --capacity-poll-interval=60s}
+      - {op: replace, path: /spec/template/spec/containers/1/args/8, value: --capacity-poll-interval=5s}
   - target: {kind: DaemonSet, name: r-drbd-agent}
     patch: |
+      - {op: replace, path: /spec/minReadySeconds, value: 0}
       - {op: replace, path: /spec/template/spec/containers/0/imagePullPolicy, value: Never}

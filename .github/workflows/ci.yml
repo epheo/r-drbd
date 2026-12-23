@@ -172,7 +172,7 @@ jobs:
           CSI_SANITY: ${{ runner.temp }}/tools/csi-sanity
 
   # Apart from build, so the envtest shards need not wait for it. The VM
-  # lanes take the PR image and the host tests as a static binary.
+  # lanes boot meanwhile and find this job by its name: await-image.sh.
   image:
     needs: changes
     if: >-
@@ -291,11 +291,12 @@ jobs:
           if-no-files-found: ignore
 
   host-suite:
-    needs: [changes, image, vm-disk]
+    needs: [changes, vm-disk]
     if: needs.changes.outputs.host-suite == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
       packages: read
     steps:
@@ -310,16 +311,10 @@ jobs:
         with:
           name: vm-disk
           path: ${{ runner.temp }}/vm-disk
-      - uses: actions/download-artifact@v8
-        with:
-          name: r-drbd-image
-          path: ${{ runner.temp }}/in
-      - uses: actions/download-artifact@v8
-        with:
-          name: host-test
-          path: ${{ runner.temp }}/in
       - env:
           WORKDIR: ${{ runner.temp }}/host-suite
+          AWAIT_IMAGE: "1"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
           tools/ci/host-suite.sh "$RUNNER_TEMP/vm-disk"
           "$RUNNER_TEMP/in/r-drbd.tar" "$RUNNER_TEMP/in/host-test"
@@ -332,7 +327,7 @@ jobs:
 
   # A third VM fits a standard runner: replicas 2 get their tiebreaker.
   two-node:
-    needs: [changes, image, vm-disk]
+    needs: [changes, vm-disk]
     if: needs.changes.outputs.two-node == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -340,6 +335,7 @@ jobs:
       NODES: "3"
       WORKER_MEM: "3584"
     permissions:
+      actions: read
       contents: read
       packages: read
     steps:
@@ -354,12 +350,10 @@ jobs:
         with:
           name: vm-disk
           path: ${{ runner.temp }}/vm-disk
-      - uses: actions/download-artifact@v8
-        with:
-          name: r-drbd-image
-          path: ${{ runner.temp }}/in
       - env:
           WORKDIR: ${{ runner.temp }}/two-node
+          AWAIT_IMAGE: "1"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: tools/ci/two-node.sh "$RUNNER_TEMP/vm-disk" "$RUNNER_TEMP/in/r-drbd.tar"
       - if: failure()
         uses: actions/upload-artifact@v7
