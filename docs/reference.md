@@ -71,7 +71,7 @@ Status:
 | `splitPairs[]` | Replica pairs in split brain: `a`, `b`; the `SplitBrain` condition says the same in words |
 | `attachmentErrors[]` | Attached nodes without a diskless replica: `node`, `reason` (NoPort, TooManyPeers, Departing), `message`; an entry goes once the node has a replica or is unpublished |
 | `observedGeneration` | Spec generation the controller last wrote status for |
-| `replicas[]` | `node`, `present`, `diskState`, `syncPercent`, `peers`, `inUse`, `quorum`, `devicePath`, `allocatedBytes`, `sizeBytes`, `observedGeneration`, `lastError`, `unreachablePeers` |
+| `replicas[]` | `node`, `present`, `diskState`, `syncPercent`, `peers`, `inUse`, `quorum`, `devicePath`, `allocatedBytes`, `sizeBytes`, `observedGeneration`, `lastError`, `restoredFrom`, `unreachablePeers` |
 | `replicas[].unreachablePeers[]` | Stuck DRBD connections from this node: `node`, `address`, `port`, `since`, `result` (Refused, Filtered, TimedOut, Accepted, Failed), `probedAt`, `error`, `peerRun` (the peer agent run probed) |
 
 Finalizer `r-drbd.io/volume` holds deletion until every replica is removed.
@@ -194,6 +194,8 @@ Volume Events: `Evicted`, `EvictionBlocked`, `TiebreakerAdded`, `ResolveCleared`
 
 Snapshot Events: `ImageCopiesDiffer` (Warning, once when `copiesIdentical` is written false; names each holder's digest), `SnapshotLvConflict` (Warning, from a node's agent: an LV of the snapshot LV's name without this Snapshot's uid tag; the round fails and the LV stays), `ImageDiscoveryIncomplete` (Warning, once when a discovery has waited 10 minutes; names the silent nodes), `ImageLost` (Warning, once when a discovery ends Lost).
 
+Node Events: `GracefulShutdownOff` (Warning: kubelet holds no shutdown delay lock), `HostDrbdUnits` (Warning: the host's own DRBD units are loaded), `DrbdModuleMissing` (Warning: no DRBD module; the node serves without replication).
+
 ## CSI driver
 
 Name `r-drbd.io`.
@@ -212,7 +214,7 @@ Topology key: `r-drbd.io/node`, on local volumes only.
 ## Command line
 
     r-drbd controller [--csi-endpoint URL] [--namespace NS] [--identity ID]
-    r-drbd agent --node NAME [--csi-endpoint URL] [--namespace NS] [--res-dir DIR]
+    r-drbd agent --node NAME [--csi-endpoint URL] [--namespace NS] [--res-dir DIR] [--pod NAME]
     r-drbd crds
 
 | Flag | Env | Default |
@@ -221,6 +223,7 @@ Topology key: `r-drbd.io/node`, on local volumes only.
 | `--namespace` | `POD_NAMESPACE` | `r-drbd-system` |
 | `--identity` (controller) | `POD_NAME` | hostname; a random suffix is added per process |
 | `--node` (agent) | `NODE_NAME` | required |
+| `--pod` (agent) | `POD_NAME` | none; the agent's own pod, read at shutdown on hosts without systemd |
 | `--res-dir` (agent) | `R_DRBD_RES_DIR` | `/var/lib/r-drbd` |
 
 Other environment:

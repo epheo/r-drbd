@@ -40,7 +40,7 @@ pub struct PoolSpec {
     #[schemars(length(min = 1, max = 253))]
     #[x_kube(validation = Rule::new("self == oldSelf").message("node is immutable"))]
     pub node: String,
-    #[schemars(length(min = 1, max = 253))]
+    #[schemars(length(min = 1, max = 63))]
     #[x_kube(validation = Rule::new("self == oldSelf").message("tier is immutable"))]
     pub tier: String,
     /// LVM names only (keys::LVM_NAME_PATTERN): anything else would reach

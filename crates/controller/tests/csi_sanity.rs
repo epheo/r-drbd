@@ -92,7 +92,8 @@ fn sanity_bin() -> String {
     }
 }
 
-/// Runs csi-sanity once; returns (success, summary lines).
+/// Runs csi-sanity once; returns (success, summary lines). A run whose
+/// focus matches no spec exits 0 too, and counts as failed.
 async fn sanity(bin: &str, args: Vec<String>) -> (bool, Vec<String>) {
     let mut cmd = Command::new(bin);
     cmd.args(["-ginkgo.no-color", "-ginkgo.v"]).args(args);
@@ -107,14 +108,17 @@ async fn sanity(bin: &str, args: Vec<String>) -> (bool, Vec<String>) {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     println!("{stdout}");
     eprintln!("{}", String::from_utf8_lossy(&out.stderr));
-    let summary = stdout
+    let summary: Vec<String> = stdout
         .lines()
         .filter(|l| {
             l.starts_with("Ran ") || l.contains("Passed |") || l.trim_start().starts_with("[FAIL]")
         })
         .map(str::to_owned)
         .collect();
-    (out.status.success(), summary)
+    let ran = summary
+        .iter()
+        .any(|l| l.starts_with("Ran ") && !l.starts_with("Ran 0 "));
+    (out.status.success() && ran, summary)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

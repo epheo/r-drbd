@@ -1986,6 +1986,24 @@ async fn own_tag_keeps_the_metadata() {
 }
 
 #[tokio::test]
+async fn an_lv_missing_from_the_tag_report_is_left_alone() {
+    let mut r = Rig::new(&[], FakeHost::default());
+    let x = r.x.clone();
+    reads(&x, &[lv(LV_KIB)]);
+    r.expect_check();
+    expect_lv_tags(&x, &[("pvc-2", &[])]);
+    // The state in which an untagged LV gets new metadata.
+    let w = r.pass(&[initialized(volume(GIB))], &[]).await;
+    let e = entry_of(&w).last_error.clone();
+    assert!(
+        e.as_deref()
+            .is_some_and(|e| e.contains("missing from the tag report")),
+        "{e:?}"
+    );
+    assert!(!seen(&x, "create-md") && !seen(&x, "lvchange"));
+}
+
+#[tokio::test]
 async fn new_tag_gets_metadata() {
     // An LV cut short between create-md and the tag swap.
     let (_, e) = ownership(volume(GIB), &[NEW], |x| {

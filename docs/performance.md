@@ -96,9 +96,6 @@ CPU time of each container over its first 10 min, idle:
 | Agent, node B | 0.52 |
 | Agent, node C | 0.10 |
 
-For comparison, process RSS of a Java-based DRBD control plane, idle: 756 MiB for its controller plus 35 MiB for its wrapper, 345 MiB for its node agent.
-Those figures come from another bed (one node, 2 pools, 2 resources) and another method; compare the order of magnitude only.
-
 ## Provisioning latency (s)
 
 10 sequential claims with a pod each:
@@ -120,7 +117,6 @@ Other operations, replicated class, median of 3:
 | Claim deleted to Volume gone | 7.55 | 15.80, 3.85, 7.55 |
 
 - The restore claims ask for 2Gi: when this was measured a snapshot of a 1Gi Volume reported the DRBD device size, a little above 1Gi, and a 1Gi restore claim was refused; snapshots now report the requested size and a same-size restore binds.
-- No provisioning latency of the Java-based stack was measured, so there is no direct comparison.
 - Every measured time is far below the acceptance bounds under Targets.
 
 ## Data path

@@ -4,7 +4,7 @@
 
     kubectl get pools,volumes,snapshots
     kubectl get volume pvc-<uuid> -o yaml
-    kubectl get events --field-selector involvedObject.kind=Volume
+    kubectl -n default get events --field-selector involvedObject.kind=Volume
 
 Find the Volume of a PVC:
 

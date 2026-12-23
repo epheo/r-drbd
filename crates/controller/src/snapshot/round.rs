@@ -106,6 +106,18 @@ fn timed_out(error: String, silent: &[&str]) -> Step {
     }
 }
 
+/// `missing` is empty when every ack came but this pass ran past `bound`.
+fn late(what: &str, bound: Duration, missing: &[&str]) -> String {
+    let s = bound.as_secs();
+    if missing.is_empty() {
+        return format!("{what} acknowledged, but the controller looked after its {s} s bound");
+    }
+    format!(
+        "{what} not acknowledged within {s} s by {}",
+        missing.join(", ")
+    )
+}
+
 /// The phase machine, pure.
 pub fn next(r: &Round<'_>) -> Step {
     use SnapshotPhase as P;
@@ -159,8 +171,6 @@ pub fn start_blocker(r: &Round<'_>) -> Option<String> {
     }
     let entries = st.map_or_default(|s| s.replicas.as_slice());
     let entry = |n: &str| entries.iter().find(|e| e.node == n);
-    // Each Secondary suspends after the Primary drained; with two
-    // Primaries (a live migration) neither order holds for both.
     let primaries: Vec<&str> = r
         .nodes(None)
         .into_iter()
@@ -231,11 +241,7 @@ fn suspending(r: &Round<'_>) -> Step {
         .copied()
         .collect();
     if r.phase_for.is_some_and(|d| d >= r.suspend_timeout) {
-        let error = format!(
-            "suspend not acknowledged within {} s by {}",
-            r.suspend_timeout.as_secs(),
-            missing.join(", ")
-        );
+        let error = late("suspend", r.suspend_timeout, &missing);
         return timed_out(error, &missing);
     }
     if !missing.is_empty() {
@@ -300,11 +306,7 @@ fn taking(r: &Round<'_>) -> Step {
         return go(P::Ready, None);
     }
     if r.phase_for.is_some_and(|d| d >= r.take_timeout) {
-        let error = format!(
-            "take not acknowledged within {} s by {}",
-            r.take_timeout.as_secs(),
-            missing.join(", ")
-        );
+        let error = late("take", r.take_timeout, &missing);
         return timed_out(error, &missing);
     }
     Step::Stay
