@@ -194,7 +194,8 @@ Pick the link of the whole disk (no `-part` suffix); the target (`../../nvme1n1`
 | Reason | Status | Meaning |
 |---|---|---|
 | `ThinPoolReady` | True | The thin pool is usable |
-| `ThinPoolUnavailable` | False | The VG or thin pool is missing or unreadable, or LVM flags its health, or its metadata is over 80 percent used; the message says which. In the last two cases capacity stays reported and existing volumes keep running, but no new volume is placed there |
+| `ThinPoolUnavailable` | False | The VG or thin pool is missing or unreadable, or LVM flags its health, or its metadata is over 80 percent used; the message says which. In the last two cases capacity stays reported and existing volumes keep running, but no new volume is placed there; over 80 percent metadata, no snapshot starts either |
+| `ThinPoolShared` | False | An older Pool names the same `vg` and `thinPool`; its message names it. Capacity stays reported and existing volumes keep running, but no new volume is placed here |
 | `ZeroingDisabled` | False | Zeroing is off and turning it on failed |
 | `InvalidName` | False | `vg` or `thinPool` is not a valid LVM name |
 | `DeviceNotEmpty` | False | Devices mode: a path holds a signature or partitions |

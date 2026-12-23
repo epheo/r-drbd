@@ -1,6 +1,7 @@
 //! Thin LVM on this node: pool probe and capacity, volume and snapshot LVs.
 //! Every command goes through [`Exec`] with argv from the lvm crate.
 
+use model::METADATA_FULL_PERCENT;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -546,10 +547,6 @@ pub fn pool_capacity(lvs: &[Lv], thin: &str) -> Result<PoolCapacity, String> {
     })
 }
 
-/// Thin pool metadata use past which the Pool takes no new volumes: a pool
-/// whose metadata fills up stops every LV in it.
-pub const METADATA_FULL_PERCENT: u64 = 80;
-
 /// Why a thin pool that reports its capacity should still take no new
 /// volumes: LVM flags its health, or its metadata is nearly full.
 pub fn pool_health(lvs: &[Lv], thin: &str) -> Option<String> {
@@ -558,7 +555,7 @@ pub fn pool_health(lvs: &[Lv], thin: &str) -> Option<String> {
         return Some(format!("thin pool {thin} health: {}", pool.health));
     }
     pool.metadata_used
-        .filter(|m| m.above(METADATA_FULL_PERCENT))
+        .filter(|m| m.above(METADATA_FULL_PERCENT.into()))
         .map(|m| {
             format!("thin pool {thin} metadata {m} percent used, over {METADATA_FULL_PERCENT}")
         })

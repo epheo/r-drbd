@@ -38,6 +38,7 @@ pub use replicated::{DrbdEnv, RoundToFail};
 const DISK_UP_TO_DATE: &str = "UpToDate";
 const REASON_READY: &str = "ThinPoolReady";
 pub(crate) const REASON_UNAVAILABLE: &str = "ThinPoolUnavailable";
+const REASON_SHARED: &str = "ThinPoolShared";
 const REASON_ZEROING_DISABLED: &str = "ZeroingDisabled";
 const REASON_INVALID_NAME: &str = "InvalidName";
 const REASON_LVM_UNSUPPORTED: &str = "LvmUnsupported";
@@ -322,9 +323,17 @@ impl Reads {
         find_in_pool(&rows, name, thin).map(Option::<&Lv>::cloned)
     }
 
-    /// Tags of one LV (empty when it has none).
+    /// Tags of an LV known to exist (empty when it has none). A report
+    /// without it proves nothing: read as no tags, good metadata would be
+    /// written over.
     async fn tags(&mut self, lvm: &Lvm, vg: &str, lv: &str) -> Result<Vec<String>, String> {
-        Ok(self.tagged(lvm, vg, lv).await?.tags)
+        let tagged = self.tagged(lvm, vg, lv).await?;
+        match &self.tags[vg] {
+            Ok(m) if !m.contains_key(lv) => {
+                Err(format!("LV {vg}/{lv} missing from the tag report"))
+            }
+            _ => Ok(tagged.tags),
+        }
     }
 
     /// Tags and creation time of one LV (default when it is not there).
@@ -469,6 +478,46 @@ pub struct Reconciler {
 pub trait Publish: std::fmt::Debug + Send + Sync {
     /// Applies `writes`; returns the Events that did not get through.
     async fn publish(&self, writes: Vec<StatusWrite>) -> Vec<StatusWrite>;
+}
+
+/// A thin pool's capacity, with why it should take no new volumes if it is
+/// unhealthy; else the reason it cannot serve.
+type Probed = Result<(PoolCapacity, Option<String>), (&'static str, String)>;
+
+/// Status, reason and message of Available. With a capacity reported, False
+/// stops only new volumes: the existing ones go on.
+fn availability(
+    pool: &Pool,
+    probed: &Probed,
+    first: Option<String>,
+    note: Option<String>,
+) -> (&'static str, &'static str, String) {
+    match (probed, first) {
+        (Err((reason, e)), _) => (condition::FALSE, reason, e.clone()),
+        (Ok((_, Some(sick))), _) => (condition::FALSE, REASON_UNAVAILABLE, sick.clone()),
+        (Ok((_, None)), Some(first)) => (
+            condition::FALSE,
+            REASON_SHARED,
+            format!(
+                "Pool {first} already hands out thin pool {}/{}: both would promise the same space",
+                pool.spec.vg, pool.spec.thin_pool
+            ),
+        ),
+        (Ok((_, None)), None) => (condition::TRUE, REASON_READY, note.unwrap_or_default()),
+    }
+}
+
+/// The oldest Pool on `pool`'s thin pool, when that is another one. Each
+/// would count only its own volumes against the whole of it.
+fn shares_with(pool: &Pool, pools: &[&Pool]) -> Option<String> {
+    let key = |p: &Pool| (p.metadata.creation_timestamp.clone(), p.name_any());
+    pools
+        .iter()
+        .filter(|p| p.spec.vg == pool.spec.vg && p.spec.thin_pool == pool.spec.thin_pool)
+        .map(|p| key(p))
+        .min()
+        .filter(|first| *first != key(pool))
+        .map(|(_, name)| name)
 }
 
 impl Reconciler {
@@ -626,7 +675,8 @@ impl Reconciler {
         self.pool_uids.sort();
         self.unready_pools.clear();
         for pool in &pools {
-            writes.extend(self.pool(&mut reads, pool).await);
+            let first = shares_with(pool, &pools);
+            writes.extend(self.pool(&mut reads, pool, first).await);
         }
         self.flush(&mut writes).await;
         // A bad name never reaches an lvm argv, not even through lvs.
@@ -689,10 +739,16 @@ impl Reconciler {
         writes
     }
 
-    async fn pool(&mut self, reads: &mut Reads, pool: &Pool) -> Vec<StatusWrite> {
+    /// `first`: the older Pool on the same thin pool, if any.
+    async fn pool(
+        &mut self,
+        reads: &mut Reads,
+        pool: &Pool,
+        first: Option<String>,
+    ) -> Vec<StatusWrite> {
         let (vg, thin) = (&pool.spec.vg, &pool.spec.thin_pool);
         let mut built = None;
-        let probed = match (invalid_name(pool), &self.lvm_unsupported) {
+        let probed: Probed = match (invalid_name(pool), &self.lvm_unsupported) {
             (Some(e), _) => Err((REASON_INVALID_NAME, e)),
             (None, Some(e)) => Err((REASON_LVM_UNSUPPORTED, e.clone())),
             (None, None) if pool.spec.devices.is_some() => {
@@ -714,19 +770,8 @@ impl Reconciler {
             (None, None) => self.probe_pool(reads, vg, thin).await,
         };
         let generation = pool.metadata.generation;
-        let (status, reason, message) = match &probed {
-            // Capacity and chunk stay in the write: existing volumes go on.
-            Ok((_, Some(sick))) => (condition::FALSE, REASON_UNAVAILABLE, sick.clone()),
-            Ok((_, None)) => (
-                condition::TRUE,
-                REASON_READY,
-                built
-                    .as_ref()
-                    .and_then(|o| o.note.clone())
-                    .unwrap_or_default(),
-            ),
-            Err((reason, e)) => (condition::FALSE, *reason, e.clone()),
-        };
+        let note = built.as_ref().and_then(|o| o.note.clone());
+        let (status, reason, message) = availability(pool, &probed, first, note);
         let capacity = probed.map(|(c, _)| c).map_err(|(_, e)| e);
         if status == condition::FALSE {
             tracing::warn!(pool = pool.name_any(), error = %message, "pool unavailable");
@@ -794,12 +839,7 @@ impl Reconciler {
     /// volumes if it is unhealthy. Pool zeroing is switched on first:
     /// without it a new thin LV can expose blocks of deleted ones.
     /// The VG read here serves every volume of the pass.
-    async fn probe_pool(
-        &self,
-        reads: &mut Reads,
-        vg: &str,
-        thin: &str,
-    ) -> Result<(PoolCapacity, Option<String>), (&'static str, String)> {
+    async fn probe_pool(&self, reads: &mut Reads, vg: &str, thin: &str) -> Probed {
         let unavailable = |e: String| (REASON_UNAVAILABLE, e);
         let mut lvs = reads.lvs(&self.lvm, vg).await.map_err(unavailable)?;
         if lvs
@@ -810,6 +850,19 @@ impl Reconciler {
             let res = self.lvm.enable_zeroing(vg, thin).await;
             reads.invalidate(vg);
             res.map_err(|e| (REASON_ZEROING_DISABLED, e.to_string()))?;
+            lvs = reads.lvs(&self.lvm, vg).await.map_err(unavailable)?;
+        }
+        // A volume's own activation brings its pool up, but nothing is placed
+        // on a pool without figures. One with LVs may be down for a repair.
+        if lvs
+            .iter()
+            .any(|r| r.name == thin && r.thin_pool && !r.active)
+            && storage::thin_lvs(&lvs, thin).next().is_none()
+        {
+            tracing::info!(vg, thin, "activating the empty thin pool");
+            let res = self.lvm.activate(vg, thin).await;
+            reads.invalidate(vg);
+            res.map_err(|e| unavailable(e.to_string()))?;
             lvs = reads.lvs(&self.lvm, vg).await.map_err(unavailable)?;
         }
         reads.vg(&self.lvm, vg).await.map_err(unavailable)?;

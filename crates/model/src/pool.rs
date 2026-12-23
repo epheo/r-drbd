@@ -147,6 +147,10 @@ pub struct DeviceStatus {
     pub message: Option<String>,
 }
 
+/// Thin pool metadata use past which nothing new goes in: a pool whose
+/// metadata fills up stops every LV in it.
+pub const METADATA_FULL_PERCENT: u32 = 80;
+
 /// A full thin pool stalls or fails writes on every volume in it, so
 /// overcommit is an opt-in.
 pub const DEFAULT_OVERCOMMIT_PERCENT: u32 = 100;

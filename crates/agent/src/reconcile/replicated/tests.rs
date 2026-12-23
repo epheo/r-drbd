@@ -2128,6 +2128,28 @@ async fn delete_sequence() {
 }
 
 #[tokio::test]
+async fn a_primary_is_never_taken_down() {
+    let mut lines = healthy();
+    lines[0] = "exists resource name:pvc-1 role:Primary suspended:no".into();
+    let mut r = Rig::new(&lines, FakeHost::default());
+    let x = r.x.clone();
+    reads(&x, &[lv(LV_KIB)]);
+    let w = r
+        .pass(
+            &[deleting(with_entries(volume(GIB), vec![reported()]))],
+            &[],
+        )
+        .await;
+    let e = entry_of(&w);
+    assert!(e.present);
+    assert_eq!(
+        e.last_error.as_deref(),
+        Some("pvc-1 is in use on this node: stop what uses it first")
+    );
+    assert!(!seen(&x, "drbdsetup"));
+}
+
+#[tokio::test]
 async fn down_that_does_not_stick_is_an_error() {
     let mut r = Rig::new(&healthy(), FakeHost::default());
     let x = r.x.clone();

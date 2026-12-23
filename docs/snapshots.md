@@ -34,7 +34,8 @@ A snapshot of a replicated volume waits in Pending, saying why in `lastError`, u
 - every replica's agent is reachable;
 - every diskful replica is UpToDate, and every diskful or attached replica is connected to every diskful replica;
 - every diskful replica applied the current spec;
-- no other snapshot of the same volume is suspending or taking.
+- no other snapshot of the same volume is suspending or taking;
+- no diskful replica's thin pool has more than 80 percent of its metadata used;
 - at most one replica is Primary: no snapshot runs during a two-Primary live migration.
 
 A replica whose agent is down holds every snapshot of its volume; evict or detach it to take one.
