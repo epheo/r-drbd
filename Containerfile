@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked --target x86_64-unknown-linux-musl -p r-drbd \
  && install -D target/x86_64-unknown-linux-musl/release/r-drbd /out/r-drbd
 
-FROM docker.io/library/alpine:3.24 AS drbd-utils
+FROM docker.io/library/alpine:3.25 AS drbd-utils
 ARG DRBD_UTILS_VERSION=9.36.2
 ARG DRBD_UTILS_SHA256=74142a5886f98b0d07c8c24addca834ecac898af5b65bd68dfef71d4dabe1352
 RUN apk add --no-cache bash build-base flex linux-headers
