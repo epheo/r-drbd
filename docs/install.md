@@ -84,7 +84,7 @@ Install the CRDs, the controller, the agent, RBAC, the CSIDriver and default Sto
     kubectl apply -k deploy/base
 
 Everything runs in namespace `r-drbd-system`.
-The base pins one build (a `sha-` tag, `imagePullPolicy: IfNotPresent`) for the controller and every agent; use it for anything that holds data.
+The base pins one build (a release or `sha-` tag, `imagePullPolicy: IfNotPresent`) for the controller and every agent; use it for anything that holds data.
 `kubectl apply -k deploy/dev` follows `:latest` with `Always` instead, for development; see `deploy/README.md`.
 
 OpenShift and MicroShift: `deploy/base/00-namespace-rbac.yaml` already binds the privileged SCC to the agent's service account.

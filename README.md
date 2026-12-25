@@ -3,6 +3,8 @@
 Replicated block storage for Kubernetes, built on DRBD 9 and thin LVM.
 Kubernetes CRDs are the API; one static binary runs as the controller and as a per-node agent, and ships its own CSI driver.
 
+Status: alpha. The `v1alpha1` API can still change.
+
 ## Features
 
 - Local volumes (1 replica) and synchronously replicated volumes (2 or 3 replicas, DRBD protocol C, quorum with a tiebreaker).
