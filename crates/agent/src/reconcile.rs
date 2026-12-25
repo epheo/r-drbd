@@ -713,6 +713,7 @@ impl Reconciler {
         let mut snaps: Vec<&Snapshot> = snapshots.iter().map(AsRef::as_ref).collect();
         snaps.sort_by_key(|s| s.name_any());
         let round_of = |vol: &Volume, s: &Snapshot| s.is_of(vol) && replicated::in_round(s);
+        self.set_aside_orphan_files(&vols);
         for vol in &vols {
             writes.extend(self.freeze(vol, &snaps).await);
             if let Some(w) = self.volume(&mut reads, &pools, snapshots, vol).await {

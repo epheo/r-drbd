@@ -71,6 +71,7 @@ The agent reports the versions as Node annotations:
 Host paths it writes:
 
 - `/var/lib/r-drbd/<volume>.res`: DRBD resource files.
+  One whose Volume was deleted while the node was away becomes `<volume>.res.orphan`; nothing reads it, remove it when you like.
 - `/etc/drbd.d/r-drbd.res`: the include for that directory.
 - `/var/lib/drbd`, `/run/drbd`: drbd-utils state and locks, shared with any host drbd-utils.
 - `/var/lib/kubelet/plugins/r-drbd.io/`: the CSI socket.

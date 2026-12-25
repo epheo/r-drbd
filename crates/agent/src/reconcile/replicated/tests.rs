@@ -2268,6 +2268,31 @@ async fn delete_confirms_down_when_events2_lost_track() {
 }
 
 #[tokio::test]
+async fn the_file_of_a_volume_that_is_gone_is_set_aside() {
+    let mut r = Rig::new(&healthy(), FakeHost::default());
+    std::fs::create_dir_all(&r.dir).unwrap();
+    for name in ["pvc-1", "pvc-gone"] {
+        std::fs::write(r.dir.join(format!("{name}.res")), name).unwrap();
+    }
+    r.pass_pools(&[], &[], &[]).await;
+    // DRBD still runs pvc-1: its file stays.
+    assert_eq!(r.res_file().as_deref(), Some("pvc-1"));
+    assert!(!r.dir.join("pvc-gone.res").exists());
+    let kept = std::fs::read_to_string(r.dir.join("pvc-gone.res.orphan")).unwrap();
+    assert_eq!(kept, "pvc-gone");
+}
+
+#[tokio::test]
+async fn no_file_is_set_aside_before_drbd_was_read() {
+    let mut r = Rig::new(&[], FakeHost::default());
+    *r.tracker.lock().unwrap() = Tracker::default();
+    std::fs::create_dir_all(&r.dir).unwrap();
+    std::fs::write(r.dir.join("pvc-1.res"), "pvc-1").unwrap();
+    r.pass_pools(&[], &[], &[]).await;
+    assert!(r.res_file().is_some());
+}
+
+#[tokio::test]
 async fn node_leaving_the_assignment_keeps_its_data() {
     let mut r = Rig::new(&healthy(), FakeHost::default());
     let x = r.x.clone();

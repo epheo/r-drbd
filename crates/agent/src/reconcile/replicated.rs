@@ -507,6 +507,37 @@ impl Reconciler {
         }
     }
 
+    /// The resource file of a Volume deleted while this node was away still
+    /// claims a minor and ports the controller has given to others, and
+    /// drbdadm then refuses theirs. Kept under another name: with an API
+    /// server restored from an old backup, a missing Volume proves little.
+    pub(super) fn set_aside_orphan_files(&self, vols: &[&Volume]) {
+        let owned = crate::shutdown::owned(self.drbd.files.dir());
+        let orphans = owned
+            .iter()
+            .filter(|res| !vols.iter().any(|v| v.name_any() == **res));
+        for res in orphans {
+            let down = self
+                .drbd
+                .tracker
+                .lock()
+                .is_ok_and(|t| t.is_available() && t.resource(res).is_none());
+            if !down {
+                continue;
+            }
+            match self.drbd.files.set_aside(res) {
+                Ok(to) => tracing::warn!(
+                    volume = res,
+                    file = %to.display(),
+                    "no such Volume: its resource file is set aside"
+                ),
+                Err(e) => {
+                    tracing::warn!(volume = res, error = e, "stale resource file stays");
+                }
+            }
+        }
+    }
+
     /// This node left the assignment of a live Volume. An entry can vanish by
     /// an edit or a bug, so the data stays: DRBD down, files removed, entry
     /// dropped, the LV left alone as an orphan without its ownership tag.

@@ -536,20 +536,35 @@ impl ResFiles {
     pub fn install(&self, res: &str) -> Result<(), String> {
         let (from, to) = (self.candidate_path(res), self.path(res));
         std::fs::rename(&from, &to).map_err(|e| format!("install {}: {e}", to.display()))?;
-        std::fs::File::open(&self.dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| format!("sync {}: {e}", self.dir.display()))
+        self.sync_dir()
     }
 
+    /// The directory sync keeps a power cut from bringing the file back,
+    /// once its minor and ports are free for other volumes.
     pub fn remove(&self, res: &str) -> Result<(), String> {
+        let mut removed = false;
         for p in [self.path(res), self.candidate_path(res)] {
             match std::fs::remove_file(&p) {
-                Ok(()) => {}
+                Ok(()) => removed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("remove {}: {e}", p.display())),
             }
         }
-        Ok(())
+        if removed { self.sync_dir() } else { Ok(()) }
+    }
+
+    /// Renames an installed file out of drbdadm's include.
+    pub fn set_aside(&self, res: &str) -> Result<PathBuf, String> {
+        let (from, to) = (self.path(res), self.dir.join(format!("{res}.res.orphan")));
+        std::fs::rename(&from, &to).map_err(|e| format!("rename {}: {e}", from.display()))?;
+        self.sync_dir()?;
+        Ok(to)
+    }
+
+    fn sync_dir(&self) -> Result<(), String> {
+        std::fs::File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("sync {}: {e}", self.dir.display()))
     }
 
     pub fn dir(&self) -> &Path {
