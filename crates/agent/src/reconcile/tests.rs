@@ -1041,15 +1041,15 @@ fn digested(a: SnapshotAck) -> SnapshotAck {
 }
 
 #[derive(Debug, Default)]
-struct FakeHasher(std::sync::Mutex<Vec<(String, String)>>);
+struct FakeHasher(std::sync::Mutex<Vec<(String, String, u64)>>);
 
 #[async_trait::async_trait]
 impl digest::Hasher for FakeHasher {
-    async fn digest(&self, vg: &str, lv: &str) -> Result<digest::Digest, String> {
-        self.0.lock().unwrap().push((vg.into(), lv.into()));
+    async fn digest(&self, vg: &str, lv: &str, bytes: u64) -> Result<digest::Digest, String> {
+        self.0.lock().unwrap().push((vg.into(), lv.into(), bytes));
         Ok(digest::Digest {
             hex: "ab".repeat(32),
-            bytes: GIB,
+            bytes,
         })
     }
 }
@@ -1066,6 +1066,7 @@ async fn a_ready_holder_acks_its_digest_once_hashed() {
     snap.status.as_mut().unwrap().source_replicas = Some(2);
     let snap = Arc::new(snap);
     reads(&x, &[lv_row("pvc-1+snap-1", GIB_KIB, St::Inactive)]);
+    expect_tags(&x, &[("pvc-1+snap-1", &["r-drbd.clean.1073741824"])]);
     let w = r.pass(&[pool()], &[], std::slice::from_ref(&snap)).await;
     assert_eq!(snapshot_acks(&w), vec![]);
     for _ in 0..100 {
@@ -1076,7 +1077,7 @@ async fn a_ready_holder_acks_its_digest_once_hashed() {
     }
     assert_eq!(
         *hasher.0.lock().unwrap(),
-        [(VG.to_owned(), "pvc-1+snap-1".to_owned())]
+        [(VG.to_owned(), "pvc-1+snap-1".to_owned(), GIB)]
     );
 
     reads(&x, &[lv_row("pvc-1+snap-1", GIB_KIB, St::Inactive)]);
@@ -1092,6 +1093,50 @@ async fn a_ready_holder_acks_its_digest_once_hashed() {
     assert_eq!(snapshot_acks(&w), vec![]);
     x.assert_done();
     assert_eq!(hasher.0.lock().unwrap().len(), 1);
+}
+
+#[derive(Debug, Default)]
+struct FakeCleaner(std::sync::Mutex<Vec<clean::Job>>);
+
+#[async_trait::async_trait]
+impl clean::Cleaner for FakeCleaner {
+    async fn clean(&self, job: &clean::Job) -> Result<(), String> {
+        self.0.lock().unwrap().push(job.clone());
+        Ok(())
+    }
+}
+
+/// A digest vouches for the zeroes past the data too: cleaned first.
+#[tokio::test]
+async fn a_ready_holder_cleans_its_copy_before_its_digest() {
+    let x = Arc::new(ScriptedExec::new());
+    let (hasher, cleaner) = (
+        Arc::new(FakeHasher::default()),
+        Arc::new(FakeCleaner::default()),
+    );
+    let mut r = Reconciler::new(NODE, x.clone())
+        .with_digests(Digests::new(hasher.clone(), None))
+        .with_cleanings(Cleanings::new(cleaner.clone(), None));
+    let mut snap = snapshot("snap-1", "pvc-1", SnapshotPhase::Ready);
+    snap.status.as_mut().unwrap().source_replicas = Some(2);
+    reads(&x, &[lv_row("pvc-1+snap-1", GIB_KIB, St::Inactive)]);
+    expect_tags(&x, &[("pvc-1+snap-1", &["r-drbd.snap.uid-snap-1.1.2"])]);
+    let w = r.pass(&[pool()], &[], &[Arc::new(snap)]).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    x.assert_done();
+    assert_eq!(snapshot_acks(&w), vec![]);
+    assert_eq!(
+        *cleaner.0.lock().unwrap(),
+        [clean::Job {
+            uid: "uid-snap-1".into(),
+            snapshot: "snap-1".into(),
+            vg: VG.into(),
+            lv: "pvc-1+snap-1".into(),
+        }]
+    );
+    assert!(hasher.0.lock().unwrap().is_empty());
 }
 
 /// A single-replica source has no superblock and one copy: no digest.

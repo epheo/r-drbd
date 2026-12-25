@@ -96,7 +96,7 @@ A snapshot over the limit ends Failed before any IO is suspended.
 | `status.phaseSince` | When the current phase began |
 | `status.sourceReplicas` | The source Volume's replicas, written on the way into Taking |
 | `status.copiesIdentical` | Written once every holder acked a digest: true when all match. Absent while pending |
-| `status.acks[]` | Per node: `node`, `phase`, `ok`, `error`, and from its successful take `takenPool`, `lvBytes`, `allocatedBytes`, `lvCreatedAt` (when LVM created the snapshot LV), `tagSizeBytes` and `tagSourceReplicas` (what the take wrote in the LV's tag; a holder ack without them is no holder copy); after Ready, `digest` (hex sha256 over the sha256 of each 4 MiB chunk) and `digestBytes` (the range, the DRBD device size from the copy's metadata). Every later ack copies them. A `Discovering` answer: `searchedPools` (the uid of every Pool of the node), `phaseSince` (the `phaseSince` of the discovery it answers; an answer to an earlier one counts for nothing), `found`, and for a copy found `takenPool`, `lvBytes`, `lvCreatedAt`, `tagSizeBytes` and `tagSourceReplicas` (what its tag records); a found answer is a holder ack from then on, the others go once the phase moves on |
+| `status.acks[]` | Per node: `node`, `phase`, `ok`, `error`, and from its successful take `takenPool`, `lvBytes`, `allocatedBytes`, `lvCreatedAt` (when LVM created the snapshot LV), `tagSizeBytes` and `tagSourceReplicas` (what the take wrote in the LV's tag; a holder ack without them is no holder copy); after Ready, `digest` (hex sha256 over the sha256 of each 4 MiB chunk) and `digestBytes` (the range, the source's DRBD device size; the copy holds only zeroes after it). Every later ack copies them. A `Discovering` answer: `searchedPools` (the uid of every Pool of the node), `phaseSince` (the `phaseSince` of the discovery it answers; an answer to an earlier one counts for nothing), `found`, and for a copy found `takenPool`, `lvBytes`, `lvCreatedAt`, `tagSizeBytes` and `tagSourceReplicas` (what its tag records); a found answer is a holder ack from then on, the others go once the phase moves on |
 | `status.lastError` | Why it waits in Pending, or why it failed |
 | `status.conditions` | `Ready` |
 | `status.observedGeneration` | Spec generation the controller last wrote status for |
@@ -253,6 +253,7 @@ Other environment:
 | DRBD resource name, LV name | Volume name |
 | Snapshot LV name | `<volume>+<snapshot>` |
 | Snapshot LV tag | `r-drbd.snap.<snapshot uid>.<size bytes>.<source replicas>`, set by the lvcreate |
+| Snapshot LV cleaning tags | `r-drbd.cleaning.<bytes>` while its old DRBD metadata is being zeroed, `r-drbd.clean.<bytes>` once done: the byte where the data ends |
 | Resource files | `/var/lib/r-drbd/<volume>.res` |
 | Include file | `/etc/drbd.d/r-drbd.res` |
 | CSI socket | `/var/lib/kubelet/plugins/r-drbd.io/csi.sock` |

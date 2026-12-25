@@ -23,6 +23,7 @@ use model::{
 use serde_json::json;
 
 use crate::Exec;
+use crate::clean::{self, Cleaning, Cleanings};
 use crate::devices::{HostDisks, SysDisks};
 use crate::digest::{self, Digests};
 use crate::drbd::Facts;
@@ -456,6 +457,7 @@ pub struct Reconciler {
     /// Per volume, the IO suspend this agent keeps. Memory only: a restart
     /// forgets it, which only forbids takes until the next round.
     freezes: HashMap<String, Freeze>,
+    cleanings: Cleanings,
     digests: Digests,
     /// The snapshot LVs this pass found still to hash.
     digest_jobs: Vec<digest::Job>,
@@ -555,6 +557,7 @@ impl Reconciler {
             live: Arc::new(NoLiveVolumes),
             publish: None,
             freezes: HashMap::new(),
+            cleanings: Cleanings::default(),
             digests: Digests::default(),
             digest_jobs: Vec::new(),
             events: Vec::new(),
@@ -563,6 +566,13 @@ impl Reconciler {
             pool_uids: Vec::new(),
             snapshot_warnings: HashMap::new(),
         }
+    }
+
+    /// Without it this node cleans no snapshot LV, so it hashes none.
+    #[must_use]
+    pub fn with_cleanings(mut self, cleanings: Cleanings) -> Self {
+        self.cleanings = cleanings;
+        self
     }
 
     /// Without it this node hashes no snapshot LV.
@@ -1347,6 +1357,9 @@ impl Reconciler {
         lv: &str,
         prev: SnapshotAck,
     ) -> Option<SnapshotAck> {
+        if !self.digests.enabled() {
+            return None;
+        }
         let uid = snap.metadata.uid.clone()?;
         if let Some(d) = self.digests.result(&uid) {
             return Some(SnapshotAck {
@@ -1374,6 +1387,25 @@ impl Reconciler {
                 return None;
             }
         }
+        let tags = match reads.tags(&self.lvm, &place.vg, lv).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(snapshot = name, error = %e, "no digest: tag read failed");
+                return None;
+            }
+        };
+        let Some(bytes) = storage::tagged_bytes(&tags, storage::CLEAN_TAG_PREFIX) else {
+            let job = clean::Job {
+                uid,
+                snapshot: name.clone(),
+                vg: place.vg,
+                lv: lv.to_owned(),
+            };
+            if let Cleaning::Failed(e) = self.cleanings.want(job) {
+                tracing::debug!(snapshot = name, error = %e, "no digest: snapshot LV not clean");
+            }
+            return None;
+        };
         let first = vols.iter().any(|v| {
             v.metadata.deletion_timestamp.is_none() && v.restoring().is_some_and(|s| s.is(snap))
         });
@@ -1382,6 +1414,7 @@ impl Reconciler {
             snapshot: name,
             vg: place.vg,
             lv: lv.to_owned(),
+            bytes,
             first,
         });
         None
@@ -2181,8 +2214,8 @@ fn holder_missing(status: &model::SnapshotStatus) -> bool {
         .is_some_and(|n| holders < usize::try_from(n).unwrap_or(usize::MAX))
 }
 
-/// A single-replica source has no DRBD superblock to bound the digest, and
-/// a single copy nothing to match.
+/// A single-replica source has no DRBD superblock to clean, and a single
+/// copy nothing to match.
 fn wants_digest(status: &model::SnapshotStatus) -> bool {
     status.source_replicas.is_some_and(|n| n != 1)
 }

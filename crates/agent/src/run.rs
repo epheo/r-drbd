@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use kube::{Client, ResourceExt};
 
+use crate::clean::{self, Cleanings, LvCleaner};
 use crate::devices::{HostDisks, SysDisks};
 use crate::digest::{Digests, LvHasher};
 use crate::events2::Tracker;
@@ -159,8 +160,11 @@ pub async fn run(cfg: Config) -> Result<(), Error> {
     let liveness = node::Liveness::new(progress.clone(), events.is_some().then(|| tracker.clone()));
     let writer = Arc::new(Writer::new(client.clone(), &cfg.node, progress.clone()));
     let digests = Digests::new(Arc::new(LvHasher::new(exec.clone())), Some(trigger.clone()));
-    let reconciler =
-        reconciler(&cfg, &rexec, &writer, features, &tracker, &inv).with_digests(digests);
+    let cleaner = LvCleaner::new(exec.clone(), clean::zero_range);
+    let cleanings = Cleanings::new(Arc::new(cleaner), Some(trigger.clone()));
+    let reconciler = reconciler(&cfg, &rexec, &writer, features, &tracker, &inv)
+        .with_digests(digests)
+        .with_cleanings(cleanings);
 
     let listener = ::csi::bind_unix(&cfg.csi_endpoint)
         .and_then(tokio::net::UnixListener::from_std)

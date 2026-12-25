@@ -241,6 +241,10 @@ impl Lvm {
         self.change(&cmd::activate_snapshot(vg, lv)).await
     }
 
+    pub async fn set_writable(&self, vg: &str, lv: &str, writable: bool) -> Result<(), CmdError> {
+        self.change(&cmd::set_writable(vg, lv, writable)).await
+    }
+
     pub async fn deactivate(&self, vg: &str, lv: &str) -> Result<(), CmdError> {
         self.change(&cmd::deactivate(vg, lv)).await
     }
@@ -503,6 +507,22 @@ pub fn parse_snap_tag(tag: &str) -> Option<SnapTag> {
 
 pub fn is_snap_tag(tag: &str) -> bool {
     tag.starts_with(SNAP_TAG_PREFIX)
+}
+
+/// On a snapshot LV: its cleaning started, and its data ends at this byte.
+/// The superblock that said so may be gone.
+pub const CLEANING_TAG_PREFIX: &str = "r-drbd.cleaning.";
+/// On a snapshot LV: everything from this byte to its end is zero.
+pub const CLEAN_TAG_PREFIX: &str = "r-drbd.clean.";
+
+pub fn bytes_tag(prefix: &str, bytes: u64) -> String {
+    format!("{prefix}{bytes}")
+}
+
+/// The value of the [`bytes_tag`] of that prefix.
+pub fn tagged_bytes(tags: &[String], prefix: &str) -> Option<u64> {
+    tags.iter()
+        .find_map(|t| t.strip_prefix(prefix)?.parse().ok())
 }
 
 /// Pool capacity from one lvs read of the VG.

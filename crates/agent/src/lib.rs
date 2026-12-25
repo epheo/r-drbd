@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clean;
 pub mod csi;
 pub mod devices;
 pub mod digest;
