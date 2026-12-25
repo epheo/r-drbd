@@ -21,8 +21,8 @@ use model::{ReplicaStatus, Role, SnapshotPhase, Volume, VolumePhase};
 use serde_json::json;
 
 use support::{
-    FakeAgent, GIB, create_snapshot, create_volume, events_of, get_volume, node, phase_of, pool,
-    ready_reason, setup, snapshot_where, volume_spec, volume_where,
+    FakeAgent, GIB, create_snapshot, create_volume, delete_volume, events_of, get_volume, node,
+    phase_of, pool, ready_reason, setup, snapshot_where, volume_spec, volume_where,
 };
 
 /// Agent Leases stale after this in the Lease tests; the heartbeat renews
@@ -1143,6 +1143,73 @@ async fn snapshot_round_waits_for_every_agent() {
     a2.ack("s1", SnapshotPhase::Taking, true, Some("p2")).await;
     agents[2].ack("s1", SnapshotPhase::Taking, true, None).await;
     snap_in(&client, "s1", SnapshotPhase::Ready).await;
+}
+
+/// n1 left the volume in one of three ways, and may still have its LV.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_waits_for_the_copy_of_a_node_that_left() {
+    let assets = require_envtest!();
+    let (_env, client, _cfg, _ctl) = setup(&assets, |_| {}).await;
+    for n in ["n1", "n2"] {
+        node(&client, n, true).await;
+    }
+    pool(&client, "p2", "n2", "fast", 100 * GIB).await;
+    let left = FakeAgent::new(&client, "n1");
+    let agent = FakeAgent::new(&client, "n2");
+    let held = async |name: &str| {
+        delete_volume(&client, name).await;
+        volume_where(&client, name, |v| phase_of(v) == VolumePhase::Deleting).await;
+        agent.gone(name).await;
+        volume_where(&client, name, |v| {
+            cond(v, types::READY)
+                .is_some_and(|c| c.message == "waiting for n1 to remove the replica")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(get_volume(&client, name).await.is_some());
+    };
+    let released = async |name: &str| {
+        support::eventually(Duration::from_secs(20), || async {
+            get_volume(&client, name).await.is_none().then_some(())
+        })
+        .await;
+    };
+    for name in ["recorded", "leaving", "node-gone", "diskless"] {
+        create_volume(&client, name, volume_spec(GIB, 1, "fast")).await;
+        volume_where(&client, name, |v| v.spec.assignment.is_some()).await;
+        agent.ready(name).await;
+        volume_where(&client, name, |v| phase_of(v) == VolumePhase::Ready).await;
+    }
+    let entry = |allocated_bytes| model::ReplicaStatus {
+        node: "n1".into(),
+        allocated_bytes,
+        ..model::ReplicaStatus::default()
+    };
+
+    left.old_copy("recorded", &["p1"]).await;
+    held("recorded").await;
+    left.old_copy("recorded", &[]).await;
+    released("recorded").await;
+
+    left.report("leaving", entry(Some(GIB))).await;
+    held("leaving").await;
+    left.forget("leaving").await;
+    released("leaving").await;
+
+    // It never had an LV: nothing to wait for.
+    left.report("diskless", entry(None)).await;
+    delete_volume(&client, "diskless").await;
+    volume_where(&client, "diskless", |v| {
+        phase_of(v) == VolumePhase::Deleting
+    })
+    .await;
+    agent.gone("diskless").await;
+    released("diskless").await;
+
+    left.old_copy("node-gone", &["p1"]).await;
+    held("node-gone").await;
+    support::delete_node(&client, "n1").await;
+    released("node-gone").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

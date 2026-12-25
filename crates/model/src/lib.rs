@@ -25,9 +25,9 @@ pub use pool::{
 };
 pub use snapshot::{Snapshot, SnapshotAck, SnapshotPhase, SnapshotSpec, SnapshotStatus};
 pub use volume::{
-    AccessMode, AssignedReplica, Assignment, AttachmentError, AttachmentErrorReason, PeerProbe,
-    ProbeResult, ReplicaStatus, Resolve, Role, SplitPair, Volume, VolumePhase, VolumeSource,
-    VolumeSpec, VolumeStatus,
+    AccessMode, AssignedReplica, Assignment, AttachmentError, AttachmentErrorReason, OldCopy,
+    PeerProbe, ProbeResult, ReplicaStatus, Resolve, Role, SplitPair, Volume, VolumePhase,
+    VolumeSource, VolumeSpec, VolumeStatus,
 };
 
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;

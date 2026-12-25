@@ -48,17 +48,26 @@ pub const LV_LOST: &str = "LV missing after it was reported present; not recreat
 /// only past byte 96 stay apart. A name that fits is used as is, so the
 /// managers of existing entries never change.
 pub fn agent_field_manager(node: &str) -> String {
-    const PREFIX: &str = "r-drbd-agent-";
+    node_field_manager("r-drbd-agent-", node)
+}
+
+/// Its own manager: an apply drops every field its manager wrote before
+/// and leaves out now, so under the agent's it would drop the replica entry.
+pub fn old_copy_field_manager(node: &str) -> String {
+    node_field_manager("r-drbd-copies-", node)
+}
+
+fn node_field_manager(prefix: &str, node: &str) -> String {
     const MAX: usize = 128;
     const KEEP: usize = 96;
-    if PREFIX.len() + node.len() <= MAX {
-        return format!("{PREFIX}{node}");
+    if prefix.len() + node.len() <= MAX {
+        return format!("{prefix}{node}");
     }
     let mut cut = KEEP;
     while !node.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{PREFIX}{}-{:016x}", &node[..cut], fnv1a(node.as_bytes()))
+    format!("{prefix}{}-{:016x}", &node[..cut], fnv1a(node.as_bytes()))
 }
 
 /// FNV-1a 64: fixed forever, since a manager name must not change between builds.
@@ -124,6 +133,7 @@ mod tests {
         assert!(m.len() <= 128, "{}", m.len());
         assert!(m.starts_with(&format!("r-drbd-agent-{}-", "a".repeat(96))));
         assert_eq!(m, agent_field_manager(&long), "stable");
+        assert!(old_copy_field_manager(&long).len() <= 128);
         let other = format!("{}b", "a".repeat(252));
         assert_ne!(m, agent_field_manager(&other), "differs past the cut");
         assert_eq!(

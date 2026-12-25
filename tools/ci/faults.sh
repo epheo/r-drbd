@@ -228,6 +228,19 @@ lost_node() {
     retry 300 "$REP in sync" in_sync "$REP" 1 2
     verify_on node2 rep "$files"
     replicas_equal "$REP" 1 ci-devices 2 ci-vg
+
+    log "the delete takes the old copy on node3 along"
+    old_copy_on_3() { [ "$(rep_get '{.status.oldCopies[*].node}')" = node3 ]; }
+    retry 60 "$REP names its old copy on node3" old_copy_on_3
+    vm 3 lvs "ci-devices/$REP" >/dev/null || die "$REP: no old copy on node3"
+    gone pvc rep
+    k wait "volumes.r-drbd.io/$REP" --for=delete --timeout=300s >/dev/null
+    local n lvs
+    for n in 1:ci-devices 2:ci-vg 3:ci-devices; do
+        # Read first: in a pipe with grep, a failed lvs would read as no LV.
+        lvs=$(vm "${n%:*}" lvs --noheadings -o lv_name "${n#*:}") || die "node${n%:*}: lvs failed"
+        ! grep -qw -- "$REP" <<< "$lvs" || die "node${n%:*}: $REP left behind"
+    done
 }
 
 cluster_up 8 8 8
@@ -235,10 +248,10 @@ case $part in
     upgrade)
         upgrade
         power_cut
+        gone pvc rep
         ;;
     lost-node) lost_node ;;
 esac
-gone pvc rep
 for n in $VMS; do vm_same_boot "$n"; done
 mem_peaks | tee "$WORKDIR/logs/memory-peaks.log"
 log "faults lane passed: $part"

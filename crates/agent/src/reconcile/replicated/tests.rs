@@ -8,7 +8,7 @@ use std::time::Duration;
 use drbd_config::Features;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use model::{
-    AssignedReplica, Assignment, Pool, PoolSpec, PoolStatus, ReplicaStatus, Resolve, Role,
+    AssignedReplica, Assignment, OldCopy, Pool, PoolSpec, PoolStatus, ReplicaStatus, Resolve, Role,
     Snapshot, SnapshotAck, SnapshotPhase, SnapshotSpec, SnapshotStatus, SplitPair, Volume,
     VolumeSource, VolumeSpec, VolumeStatus,
 };
@@ -2375,6 +2375,100 @@ async fn node_leaving_the_assignment_keeps_its_data() {
     );
     assert!(r.res_file().is_none());
     assert!(!seen(&x, "lvremove"));
+    // Never neither: the entry goes only after the copy is on record.
+    let at = |f: fn(&StatusWrite) -> bool| w.iter().position(f).unwrap();
+    assert!(
+        at(|w| matches!(w, StatusWrite::OldCopies { .. }))
+            < at(|w| matches!(w, StatusWrite::VolumeGone { .. }))
+    );
+    assert_eq!(old_copies(&w), Some(vec![POOL.to_owned()]));
+}
+
+fn old_copies(w: &[StatusWrite]) -> Option<Vec<String>> {
+    w.iter().find_map(|w| match w {
+        StatusWrite::OldCopies { name, copy } if name == "pvc-1" && copy.node == NODE => {
+            Some(copy.pools.clone())
+        }
+        _ => None,
+    })
+}
+
+fn with_old_copy(mut v: Volume, pools: &[&str]) -> Volume {
+    v.status
+        .get_or_insert_with(VolumeStatus::default)
+        .old_copies = vec![OldCopy {
+        node: NODE.into(),
+        pools: pools.iter().map(|p| (*p).to_owned()).collect(),
+    }];
+    v
+}
+
+#[tokio::test]
+async fn delete_removes_the_old_copy_of_a_tiebreaker() {
+    let mut r = Rig::new(&[], FakeHost::default());
+    let x = r.x.clone();
+    reads(&x, &[lv(LV_KIB)]);
+    x.expect(argv::status("pvc-1"), code(10, "", ""));
+    expect_lvs(&x, &[lv(LV_KIB)]);
+    x.expect(lvm::cmd::remove(VG, "pvc-1"), ok(""));
+    expect_lvs(&x, &[]);
+    let v = with_old_copy(diskless_here(volume(GIB), "UpToDate"), &[POOL]);
+    let w = r.pass(&[deleting(v)], &[]).await;
+    assert_eq!(entry_of(&w).last_error, None);
+    assert_eq!(old_copies(&w), Some(vec![]));
+}
+
+#[tokio::test]
+async fn an_old_copy_removed_by_hand_leaves_the_record() {
+    let mut r = Rig::new(&[], FakeHost::default());
+    let x = r.x.clone();
+    reads(&x, &[]);
+    r.expect_check();
+    up_plan(&x);
+    let v = with_old_copy(diskless_here(volume(GIB), "UpToDate"), &[POOL]);
+    let w = r.pass(&[v], &[]).await;
+    assert_eq!(old_copies(&w), Some(vec![]));
+}
+
+/// Pool a on VG "vg-a" was the replica's before; it is on pool-n1 now.
+fn second_pool() -> Arc<Pool> {
+    let mut p = Pool::clone(&pool());
+    p.metadata.name = Some("a".into());
+    p.spec.vg = "vg-a".into();
+    Arc::new(p)
+}
+
+#[tokio::test]
+async fn an_unreadable_pool_holds_the_delete_only_for_a_recorded_copy() {
+    for (recorded, error) in [
+        (&["a"][..], Some("old copy in pool a not removed: ")),
+        (&[], None),
+    ] {
+        let mut r = Rig::new(&[], FakeHost::default());
+        let x = r.x.clone();
+        x.expect(lvm::cmd::lvs("vg-a"), code(5, "", "io error"));
+        reads(&x, &[lv(LV_KIB)]);
+        if error.is_none() {
+            x.expect(argv::status("pvc-1"), code(10, "", ""));
+            expect_lvs(&x, &[lv(LV_KIB)]);
+            x.expect(lvm::cmd::remove(VG, "pvc-1"), ok(""));
+            expect_lvs(&x, &[]);
+        }
+        let vol = with_entries(with_old_copy(volume(GIB), recorded), vec![reported()]);
+        let w = r
+            .pass_pools(&[second_pool(), pool()], &[deleting(vol)], &[])
+            .await;
+        let entry = entry_of(&w);
+        assert_eq!(entry.present, error.is_some());
+        assert_eq!(entry.last_error.is_some(), error.is_some());
+        assert!(
+            entry
+                .last_error
+                .unwrap_or_default()
+                .starts_with(error.unwrap_or(""))
+        );
+        assert_eq!(old_copies(&w), None, "the record stays as it is");
+    }
 }
 
 fn grown(size: u64, generation: i64, peer_kib: Option<u64>) -> Volume {
