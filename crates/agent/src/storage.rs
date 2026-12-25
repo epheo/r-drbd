@@ -454,9 +454,10 @@ pub fn host_scan_warning(
     }
 }
 
-/// Set by lvcreate on every DRBD backing LV: made by r-drbd and never held
-/// data, so its DRBD metadata may be (re)created. The ownership tag that
-/// replaces it lives in `drbd::md_tag`.
+/// Made by r-drbd, and nothing in it counts, so its DRBD metadata may be
+/// (re)created: a backing LV from its lvcreate on, and the copy of a node
+/// that lost its replica. The ownership tag that replaces it lives in
+/// `drbd::md_tag`.
 pub const NEW_TAG: &str = "r-drbd.new";
 
 pub const FROM_TAG_PREFIX: &str = "r-drbd.from.";

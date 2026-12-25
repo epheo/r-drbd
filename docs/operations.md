@@ -136,6 +136,7 @@ Local volumes (`replicas: 1`) cannot be evicted; remove the node from `spec.evic
 
 If the evicted node is alive, its agent takes DRBD down and keeps the LV as an orphan.
 Remove it by hand once you no longer need it.
+Placed on that node again, the volume reuses the LV and syncs in full.
 
 An evicted node whose agent is down keeps its replica entry in the Volume status until the agent returns and tears the old replica down, or its Node object is deleted.
 Until then no new replica goes to that node.
