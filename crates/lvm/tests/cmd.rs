@@ -155,10 +155,22 @@ fn changes_put_options_before_names() {
         cmd::deactivate("vg1", "pvc-1"),
         v(&["lvchange", "--config", C, "--activate", "n", "vg1/pvc-1"])
     );
-    for (writable, p) in [(true, "rw"), (false, "r")] {
+    for (writable, p, other) in [
+        (true, "rw", r#"lv_permissions="read-only""#),
+        (false, "r", r#"lv_permissions="writeable""#),
+    ] {
         assert_eq!(
             cmd::set_writable("vg1", "snap-1", writable),
-            v(&["lvchange", "--config", C, "--permission", p, "vg1/snap-1"])
+            v(&[
+                "lvchange",
+                "--config",
+                C,
+                "--permission",
+                p,
+                "--select",
+                other,
+                "vg1/snap-1"
+            ])
         );
     }
     assert_eq!(

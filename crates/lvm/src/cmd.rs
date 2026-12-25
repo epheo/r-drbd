@@ -256,10 +256,19 @@ pub fn deactivate(vg: &str, lv: &str) -> Vec<String> {
     lvm("lvchange", &["--activate", "n"], format!("{vg}/{lv}"))
 }
 
-/// Only on an inactive LV: the permission of a live device stays as it is.
+/// Selects only an LV of the other permission: lvchange fails on one that
+/// has it already.
 pub fn set_writable(vg: &str, lv: &str, writable: bool) -> Vec<String> {
-    let p = if writable { "rw" } else { "r" };
-    lvm("lvchange", &["--permission", p], format!("{vg}/{lv}"))
+    let (p, other) = if writable {
+        ("rw", r#"lv_permissions="read-only""#)
+    } else {
+        ("r", r#"lv_permissions="writeable""#)
+    };
+    lvm(
+        "lvchange",
+        &["--permission", p, "--select", other],
+        format!("{vg}/{lv}"),
+    )
 }
 
 /// One lvchange for both lists, so a swap never leaves neither tag.
