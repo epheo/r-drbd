@@ -10,7 +10,7 @@ The image holds static binaries on scratch: r-drbd and drbd-utils. With R_DRBD_H
 
 ## Image version
 
-`base` pins one build: `ghcr.io/epheo/r-drbd:sha-<short commit>` with `imagePullPolicy: IfNotPresent` on the controller and the agent.
+`base` pins one build, a release (`v<version>`) or a commit (`sha-<short commit>`), with `imagePullPolicy: IfNotPresent` on the controller and the agent.
 The tag is written in the two pod manifests and in the `images:` entry of `base/kustomization.yaml`, which overlays override.
 Every agent then runs the same build, and a restarted pod starts from the node's copy even while the registry is unreachable.
 
@@ -24,4 +24,4 @@ Each build on main is tagged `sha-<short commit>`, each release `v<version>`.
 A release bumps every place that names the tag together: `base/20-controller.yaml`, `base/30-agent.yaml` and `newTag` in `base/kustomization.yaml`.
 A workspace test fails when those places disagree.
 Changing the tag changes the pod spec, so `kubectl apply -k` rolls both.
-Keep `Always` with a tag that can move; `IfNotPresent` only with a `sha-` tag or a digest.
+Keep `Always` with a tag that can move; `IfNotPresent` only with a `sha-` tag, a release tag or a digest.
