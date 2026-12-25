@@ -2087,6 +2087,63 @@ async fn stale_tags_are_made_new_then_recreated() {
     }
 }
 
+/// `v` with n1 the tiebreaker and n3 diskful, UpToDate or not.
+fn diskless_here(mut v: Volume, peer_disk: &str) -> Volume {
+    v.spec.assignment.as_mut().unwrap().replicas = vec![
+        replica("n1", 0, Role::Tiebreaker),
+        replica("n2", 1, Role::Diskful),
+        replica("n3", 2, Role::Diskful),
+    ];
+    let peer = ReplicaStatus {
+        disk_state: Some(peer_disk.into()),
+        ..peer_entry("n3", false)
+    };
+    with_entries(initialized(v), vec![peer])
+}
+
+#[tokio::test]
+async fn an_old_copy_on_a_diskless_node_is_marked_stale() {
+    let mut r = Rig::new(&[], FakeHost::default());
+    let x = r.x.clone();
+    reads(&x, &[lv(LV_KIB)]);
+    // Same volume, same node id: without the mark it would pass as current.
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, "other"])]);
+    expect_change(&x, "pvc-1", &[NEW], &[OWN]);
+    r.expect_check();
+    up_plan(&x);
+    let w = r.pass(&[diskless_here(volume(GIB), "UpToDate")], &[]).await;
+    assert_eq!(entry_of(&w).last_error, None);
+}
+
+#[tokio::test]
+async fn an_old_copy_keeps_its_tag_while_no_peer_has_the_data() {
+    let mut r = Rig::new(&[], FakeHost::default());
+    let x = r.x.clone();
+    reads(&x, &[lv(LV_KIB)]);
+    r.expect_check();
+    up_plan(&x);
+    r.pass(&[diskless_here(volume(GIB), "Outdated")], &[]).await;
+    assert!(!seen(&x, "lvchange"));
+}
+
+#[tokio::test]
+async fn an_old_copy_from_before_an_expand_grows_before_its_metadata() {
+    let mut r = Rig::new(&[], FakeHost::default());
+    let x = r.x.clone();
+    reads(&x, &[lv(LV_KIB)]);
+    expect_lv_tags(&x, &[("pvc-1", &[NEW])]);
+    x.expect(lvm::cmd::extend(VG, "pvc-1", LV2_KIB * 1024), ok(""));
+    expect_lvs(&x, &[lv(LV2_KIB)]);
+    r.expect_check();
+    expect_lv_tags(&x, &[("pvc-1", &[NEW])]);
+    expect_md(&x, &[NEW]);
+    up_plan(&x);
+    // The tiebreaker entry of before its promotion.
+    let v = with_entries(initialized(volume(2 * GIB)), vec![reported()]);
+    let w = r.pass(&[v], &[]).await;
+    assert_eq!(entry_of(&w).last_error, None);
+}
+
 #[tokio::test]
 async fn untagged_lv_is_stale_only_for_a_departed_node() {
     // Initialized and no entry here: this node left and came back.
@@ -2310,7 +2367,7 @@ async fn node_leaving_the_assignment_keeps_its_data() {
         .expect(argv::status("pvc-1"), code(10, "", ""));
     // The bytes stay, the proof of ownership goes.
     expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN, "other"])]);
-    expect_change(&x, "pvc-1", &[], &[OWN, FROM, CLEAN]);
+    expect_change(&x, "pvc-1", &[NEW], &[OWN, FROM, CLEAN]);
     let w = r.pass(&[with_entries(v, vec![reported()])], &[]).await;
     assert!(
         w.iter()

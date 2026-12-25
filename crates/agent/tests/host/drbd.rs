@@ -1052,7 +1052,7 @@ async fn drbd_replicated_lifecycle() {
     println!("device sectors {before} -> {after}");
     assert!(after * 512 >= 2 * GIB);
 
-    // Departure: down, file gone, LV kept without its tag.
+    // Departure: down, file gone, LV kept and marked stale.
     let mut away = a.vol.clone();
     away.spec.assignment.as_mut().unwrap().replicas[0].node = "elsewhere".into();
     let saved = std::mem::replace(&mut a.vol, away);
@@ -1060,18 +1060,12 @@ async fn drbd_replicated_lifecycle() {
     assert!(a.entry.is_none());
     assert!(lv_names(&lvm()).await.contains(&"rw-a".to_owned()));
     assert_eq!(
-        lvm()
-            .tags(VG)
-            .await
-            .unwrap()
-            .remove("rw-a")
-            .unwrap_or_default(),
-        Vec::<String>::new()
+        lvm().tags(VG).await.unwrap().remove("rw-a").unwrap(),
+        ["r-drbd.new"]
     );
     wait(&h.tracker, "down", |t| t.resource("rw-a").is_none()).await;
 
-    // Back with no entry on an initialized volume: stale, made new and
-    // created again.
+    // Back again: its metadata is created again.
     a.vol = saved;
     a.pass(&pools, &[]).await;
     assert_eq!(a.error(), None);

@@ -540,7 +540,7 @@ impl Reconciler {
 
     /// This node left the assignment of a live Volume. An entry can vanish by
     /// an edit or a bug, so the data stays: DRBD down, files removed, entry
-    /// dropped, the LV left alone as an orphan without its ownership tag.
+    /// dropped, the LV left alone as an orphan marked stale.
     async fn drbd_depart(
         &mut self,
         reads: &mut Reads,
@@ -560,9 +560,8 @@ impl Reconciler {
                     "node left the assignment: LV kept as an orphan"
                 );
             }
-            // Placed here again, the copy is stale and must not pass as ours.
             if result.is_ok() {
-                result = self.drop_md_tags(reads, &place, lv).await;
+                result = self.mark_stale(reads, &place, lv).await;
             }
         }
         match result {
@@ -581,7 +580,27 @@ impl Reconciler {
         }
     }
 
-    async fn drop_md_tags(&self, reads: &mut Reads, place: &Place, lv: &str) -> Result<(), String> {
+    /// A node that was away while it lost its replica never departed: its
+    /// old metadata would pass as current with its old node id.
+    async fn mark_old_copy(
+        &self,
+        reads: &mut Reads,
+        pools: &[&Pool],
+        s: &Step<'_>,
+        name: &str,
+    ) -> Result<(), String> {
+        let lv = lvm::names::volume_lv(name);
+        if s.peer_has_data()
+            && let Some((place, _)) = self.find_lv(reads, pools, &lv).await
+        {
+            self.mark_stale(reads, &place, &lv).await?;
+        }
+        Ok(())
+    }
+
+    /// Placed here again, whatever this node was in between, the copy gets
+    /// new metadata and a full sync.
+    async fn mark_stale(&self, reads: &mut Reads, place: &Place, lv: &str) -> Result<(), String> {
         let tags = reads.tags(&self.lvm, &place.vg, lv).await?;
         let del: Vec<&str> = tags
             .iter()
@@ -591,7 +610,10 @@ impl Reconciler {
         if del.is_empty() {
             return Ok(());
         }
-        let r = self.lvm.change_tags(&place.vg, lv, &[], &del).await;
+        let r = self
+            .lvm
+            .change_tags(&place.vg, lv, &[storage::NEW_TAG], &del)
+            .await;
         reads.tags.remove(&place.vg);
         r.map_err(|e| e.to_string())
     }
@@ -914,6 +936,7 @@ impl Reconciler {
             });
             Some((b, chunk, place))
         } else {
+            self.mark_old_copy(reads, pools, s, &name).await?;
             None
         };
 
@@ -1132,7 +1155,14 @@ impl Reconciler {
         created: bool,
     ) -> Result<(LvRow, bool), String> {
         let (vg, lv) = (place.vg.as_str(), r.name.as_str());
-        let may_grow = !s.round && s.may_grow(created);
+        let mut may_grow = s.may_grow(created);
+        if r.size_bytes < desired && !may_grow && s.initialized() {
+            // An old copy, of before an expand: it syncs in full, so its old
+            // metadata may end up in the data area.
+            let tags = reads.tags(&self.lvm, vg, lv).await?;
+            may_grow = tags.iter().any(|t| t == storage::NEW_TAG);
+        }
+        let may_grow = may_grow && !s.round;
         let mut changed = false;
         if !r.active {
             changed = true;
@@ -2300,6 +2330,24 @@ impl Step<'_> {
             .status
             .as_ref()
             .is_some_and(|st| st.initialized_at.is_some())
+    }
+
+    /// Another diskful replica is UpToDate, as last reported.
+    fn peer_has_data(&self) -> bool {
+        let entries = self
+            .vol
+            .status
+            .as_ref()
+            .map_or_default(|st| st.replicas.as_slice());
+        self.a
+            .replicas
+            .iter()
+            .filter(|p| p.role == Role::Diskful && p.node != self.mine.node)
+            .any(|p| {
+                entries
+                    .iter()
+                    .any(|e| e.node == p.node && e.disk_state.as_deref() == Some("UpToDate"))
+            })
     }
 
     /// Growth moves the end of the device where internal metadata lives, so
