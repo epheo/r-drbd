@@ -13,4 +13,4 @@ resources:
 # deploy/dev follows :latest instead.
 images:
   - name: ghcr.io/epheo/r-drbd
-    newTag: sha-1daaff1
+    newTag: sha-057e1ef
