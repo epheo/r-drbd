@@ -116,7 +116,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo nextest archive --workspace --locked --archive-file nextest.tar.zst
@@ -140,7 +140,7 @@ jobs:
     steps:
       # The tests read the tree at the path they were built from.
       - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest@0.9.152
       # envtest runs a real etcd and kube-apiserver for the controller tests;
