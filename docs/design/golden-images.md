@@ -41,7 +41,8 @@ Not in this design (section 13): backing chains or qcow2, asynchronous replicati
 | Preconditions | The snapshot LV location, sizes and copy digests in the acks; a synced resize for every grow. | done |
 | Status recovery | Snapshot LV tags and the recovery of a lost Snapshot status from them (6.7). | done |
 | Clean image copies | Each holder zeroes the old DRBD metadata of its copy once (6.9). | done |
-| Restore at full size | Section 7 and the pages it changes; its own change after the preconditions, independent of the rest. | planned |
+| Restore at full size | A restored replica is cut from a clean copy at its full size (7.1 to 7.3, 7.6). | done |
+| Restore reporting | `copyOf`, `fallback` and the Events of 7.4, 7.5 and 7.7; checksums on the connections of a copy that syncs (7.5, 9.3). | planned |
 | Capacity | Image-based replicas charged at full size (10.2). | planned |
 | Measurements | Section 14, read latency first. | planned |
 | Image lifecycle | Section 6. | planned |
@@ -253,7 +254,7 @@ Backups:
 
 - A crash anywhere repeats the run: before the cleaning tag the superblock is intact; after it, the tag's value counts. Repeating the write is harmless, since an image copy never holds live metadata.
 - The source volume is untouched: the write lands on the copy's own thin mappings.
-- A copy that cannot be cleaned stays unclean and acks no digest: a restore uses it on the initial node only, as the sync source. Retried every minute.
+- A copy that cannot be cleaned stays unclean and acks no digest: a replica cut from it is never proven, so its restore syncs. Retried every minute.
 - A warm copy is cleaned the same way before it is tagged warm.
 
 ## 7. A disk from an image
@@ -272,8 +273,8 @@ Governs every replicated restore: plain restores, VM disks and the warm Volume's
 
 Runs when the Volume is restoring and the replica's LV is missing in its Pool.
 
-1. Wait for the local image copy to be clean (6.9). One that cannot be cleaned makes a peer a fallback with `CopyNotUsable`; the initial node uses it unproven.
-2. lvcreate a thin snapshot of it, with `r-drbd.new`, `r-drbd.from.<volume uid>.<snapshot uid>`, `r-drbd.seed.<volume uid>.<snapshot uid>` and the copy's `r-drbd.clean.<la_size>` in the same command. Its size is L0.
+1. Wait for the local image copy to be clean (6.9). One that cannot be cleaned is used all the same, unproven: the sync source on the initial node, a sync target elsewhere.
+2. lvcreate a thin snapshot of it, with `r-drbd.new`, `r-drbd.from.<volume uid>.<snapshot uid>`, `r-drbd.seed.<volume uid>.<snapshot uid>` and the copy's `r-drbd.clean.<la_size>`, when it has one, in the same command. Its size is L0.
 3. lvextend to G when the LV is smaller. [L0, G) has no thin mappings and reads zero unwritten.
 4. create-md at G and the metadata tag, after the resource file is written.
 
@@ -288,8 +289,8 @@ A parser test on captured real dump-md output pins the fields: a value parsed wr
 ### 7.4 Fallback replicas
 
 - A peer becomes a fallback when its Pool has no local copy and no warm copy in progress (`NoLocalCopy`, `CopyNotUsable`), the lvcreate failed (`RestoreFailed`), or the Snapshot is gone or of another uid (`SnapshotNotFound`). After a restart the reason reads `Unknown`. The entry carries `fallback: <reason>`, derived every pass from the tags: an LV in its Pool with no from tag for this Volume and Snapshot. A missing field means unknown, never fallback.
-- None of these makes the initial node a fallback: its restore does not start, and the error names the cause. Only a copy that cannot be cleaned still serves there, as the sync source.
-- Its LV: a new empty thin LV at G with `r-drbd.new`; a warm Volume's target at exactly `lvBytes`.
+- None of these makes the initial node a fallback: its restore does not start, and the error names the cause.
+- Its LV: a new empty thin LV at G with `r-drbd.new`, never below L_img; a warm Volume's target at exactly `lvBytes`.
 - The marked entry is written before any other step of the replica: it lets the initial node end its wait at once on a connected fallback, while an unmarked connected peer is waited for as a possibly lagging entry (7.5).
 - A fallback comes up like any replica: resource file, create-md at G, up; DRBD syncs it in full from an UpToDate peer, zero chunks as discards. It is never declared in sync: the no-sync start requires every assigned diskful peer connected and proven, so a fallback forces the sync source (7.5). One `RestoreFullSync` Event names the replica and its reason.
 

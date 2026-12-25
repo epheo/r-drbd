@@ -40,7 +40,7 @@ Conditions:
 
 Degraded reasons: `ReplicaMissing`, `ReplicaNotUpToDate`, `ReplicaDisconnected`, `NodeUnreachable`.
 A resize of a Ready volume keeps `Ready` True with reason `Resizing`.
-A volume never Ready yet stays Provisioning below its size, with `Ready` False and reason `Resizing`: a restore larger than its snapshot grows before its first Ready.
+A volume never Ready yet stays Provisioning below its size, with `Ready` False and reason `Resizing`: a restore asked for more room before its first Ready.
 A publish to a node listed in `attachmentErrors` fails at once with ResourceExhausted and that entry's message; the pod event shows it, other nodes are not affected.
 
 Logs:

@@ -23,7 +23,7 @@ use crate::drbd::{self, DRBD_TIMEOUT, Facts, FileInputs, Host, RealHost, ResFile
 use crate::events2::Resource;
 use crate::events2::Tracker;
 use crate::exec::{failure, run_any, run_ok};
-use crate::{ExecMode, storage};
+use crate::{ExecMode, clean, storage};
 
 const NO_DRBD: &str = "drbd-utils or the DRBD module not found on this node";
 /// The wording of drbdsetup's refusal, matched to retry.
@@ -191,10 +191,24 @@ struct Copy {
     lv: String,
     /// Carries the from tag of this Volume and that Snapshot.
     tagged: bool,
-    /// Has the size of the snapshot LV in the same lvs report: its metadata
-    /// sits where the source's did, so its data area holds nothing but the
-    /// snapshot's.
-    at_size: bool,
+    /// Cut from a clean snapshot LV: past the snapshot's data it holds only
+    /// zeroes, whatever its size.
+    clean: bool,
+}
+
+impl Copy {
+    fn proven(&self) -> bool {
+        self.tagged && self.clean
+    }
+}
+
+/// The floor of an empty replica's LV: DRBD takes the smallest replica's
+/// size, and the image's data may end past the size asked for.
+fn smallest_copy(source: Option<&Snapshot>) -> u64 {
+    source
+        .and_then(|s| s.status.as_ref())
+        .and_then(|st| st.acks.iter().filter_map(|a| a.lv_bytes).min())
+        .unwrap_or_default()
 }
 
 fn snapshot_lv_name(snap: &Snapshot) -> String {
@@ -541,7 +555,7 @@ impl Reconciler {
         let del: Vec<&str> = tags
             .iter()
             .map(String::as_str)
-            .filter(|t| drbd::is_md_tag(t) || storage::is_from_tag(t))
+            .filter(|t| drbd::is_md_tag(t) || storage::is_copy_tag(t))
             .collect();
         if del.is_empty() {
             return Ok(());
@@ -908,7 +922,7 @@ impl Reconciler {
         }
         facts.restored_from = copy
             .as_ref()
-            .filter(|c| c.tagged && c.at_size)
+            .filter(|c| c.proven())
             .and(s.vol.spec.source.as_ref())
             .map(|src| src.snapshot.clone());
 
@@ -1010,11 +1024,19 @@ impl Reconciler {
         let (vol, prev) = (s.vol, s.prev);
         let lv = lvm::names::volume_lv(&vol.name_any());
         let vg = place.vg.as_str();
-        let rows = reads.lvs(&self.lvm, vg).await?;
+        let mut rows = reads.lvs(&self.lvm, vg).await?;
         let mut row = find_in_pool(&rows, &lv, &place.thin)?.cloned();
         let extent = reads.vg(&self.lvm, vg).await?.extent_bytes;
         let desired = storage::desired_bytes(gross_bytes(vol), extent);
         let rebuilt = row.is_none() && lost_after_report(prev);
+        if let Some(r) = &row
+            && r.size_bytes < desired
+            && s.restoring()
+            && self.drop_cut_short(reads, vg, r).await?
+        {
+            rows = reads.lvs(&self.lvm, vg).await?;
+            row = None;
+        }
         let restore = row.is_none() && s.restoring();
         let mut fallback = false;
         if row.is_none() {
@@ -1027,7 +1049,7 @@ impl Reconciler {
                     );
                 }
                 let (r, fell_back) = self
-                    .restore_or_fall_back(&rows, source, s, place, &lv, desired)
+                    .restore_or_fall_back(reads, &rows, source, s, place, &lv, desired, extent)
                     .await;
                 fallback = fell_back;
                 r
@@ -1053,23 +1075,43 @@ impl Reconciler {
         if created {
             reads.created.insert(format!("{vg}/{lv}"));
         }
-        let restoring = s.restoring();
-        let r = row.ok_or_else(|| format!("LV {vg}/{lv} missing after create"))?;
-        let may_grow =
-            !s.round && (s.may_grow(created) || s.regrows(rebuilt && created, r.size_bytes));
+        let row = row.ok_or_else(|| format!("LV {vg}/{lv} missing after create"))?;
+        let (row, grown) = self
+            .activate_and_grow(reads, s, place, row, desired, created)
+            .await?;
+        Ok(Backing {
+            row,
+            grown,
+            created,
+            rebuilt,
+            restored: restore && !fallback,
+            fallback,
+        })
+    }
+
+    /// The LV active and, when [`Step::may_grow`] allows, at least `desired`
+    /// bytes; false while a needed growth waits.
+    async fn activate_and_grow(
+        &self,
+        reads: &mut Reads,
+        s: &Step<'_>,
+        place: &Place,
+        r: LvRow,
+        desired: u64,
+        created: bool,
+    ) -> Result<(LvRow, bool), String> {
+        let (vg, lv) = (place.vg.as_str(), r.name.as_str());
+        let may_grow = !s.round && s.may_grow(created);
         let mut changed = false;
         if !r.active {
             changed = true;
-            self.lvm
-                .activate(vg, &lv)
-                .await
-                .map_err(|e| e.to_string())?;
+            self.lvm.activate(vg, lv).await.map_err(|e| e.to_string())?;
         }
         let mut grown = true;
         if r.size_bytes < desired && !may_grow {
             if s.round {
                 tracing::info!(lv, "backing LV grows after the snapshot round");
-            } else if restoring {
+            } else if s.restoring() {
                 tracing::info!(lv, "restored LV grows once its disk holds data");
             } else {
                 tracing::info!(lv, "backing LV grows once the DRBD disk is attached");
@@ -1084,40 +1126,87 @@ impl Reconciler {
             );
             changed = true;
             self.lvm
-                .extend(vg, &lv, desired)
+                .extend(vg, lv, desired)
                 .await
                 .map_err(|e| e.to_string())?;
         }
         let row = if changed {
             reads.invalidate(vg);
             reads
-                .find(&self.lvm, vg, &lv, &place.thin)
+                .find(&self.lvm, vg, lv, &place.thin)
                 .await?
                 .ok_or_else(|| format!("LV {vg}/{lv} vanished"))?
         } else {
             r
         };
-        Ok(Backing {
-            row,
-            grown,
-            created,
-            rebuilt,
-            restored: restore && !fallback,
-            fallback,
-        })
+        Ok((row, grown))
+    }
+
+    /// Removes a restored LV smaller than the volume that has no metadata
+    /// tag yet: a crash came between its lvcreate and its lvextend, or the
+    /// volume was made larger since. Growing it instead could leave metadata
+    /// written just before the crash in its data area.
+    async fn drop_cut_short(
+        &self,
+        reads: &mut Reads,
+        vg: &str,
+        row: &LvRow,
+    ) -> Result<bool, String> {
+        let tags = reads.tags(&self.lvm, vg, &row.name).await?;
+        let unfinished = tags.iter().any(|t| t == storage::NEW_TAG)
+            && tags.iter().any(|t| storage::is_copy_tag(t));
+        if unfinished {
+            tracing::warn!(
+                lv = row.name,
+                vg,
+                "restored LV never finished: cutting it again"
+            );
+            let removed = self.remove_volume(vg, row).await;
+            reads.invalidate(vg);
+            removed?;
+        }
+        Ok(unfinished)
+    }
+
+    /// Whether this node still cleans its snapshot LV of `snap`. One that
+    /// cannot be cleaned is used as it is: the restore then syncs.
+    async fn cleaning(&self, reads: &mut Reads, snap: &Snapshot, place: &Place) -> bool {
+        let lv = snapshot_lv_name(snap);
+        let uid = snap.metadata.uid.clone().unwrap_or_default();
+        // Any other trouble with that LV is for the restore itself to name.
+        let Ok(tagged) = reads.tagged(&self.lvm, &place.vg, &lv).await else {
+            return false;
+        };
+        if !matches!(
+            super::snap_tags(&tagged.tags, &uid),
+            super::SnapTags::Own(_)
+        ) || storage::tagged_bytes(&tagged.tags, storage::CLEAN_TAG_PREFIX).is_some()
+        {
+            return false;
+        }
+        let job = clean::Job {
+            uid,
+            snapshot: snap.name_any(),
+            vg: place.vg.clone(),
+            lv,
+        };
+        self.cleanings.want(job) == clean::Cleaning::Pending
     }
 
     /// Restores this replica's LV from its copy. A peer that cannot starts
     /// empty and syncs in full from the initial node (true); the initial
     /// node has nothing to sync from, so its error stands.
+    #[allow(clippy::too_many_arguments)]
     async fn restore_or_fall_back(
         &self,
+        reads: &mut Reads,
         rows: &[LvRow],
         source: Option<&Snapshot>,
         s: &Step<'_>,
         place: &Place,
         lv: &str,
         desired: u64,
+        extent: u64,
     ) -> (Result<(), String>, bool) {
         let vg = place.vg.as_str();
         // A discovery cleared the acks; this node's copy is still there and
@@ -1133,7 +1222,18 @@ impl Reconciler {
         // Pending digests may still prove the copies: a peer restores its
         // own, and a full sync overwrites it if the start is not clean.
         let created = if s.initial_node() || identical != Some(false) {
-            self.create_lv(rows, source, place, s.vol, lv, desired)
+            if let Some(snap) = source
+                && find_in_pool(rows, &snapshot_lv_name(snap), &place.thin)
+                    .is_ok_and(|r| r.is_some())
+                && self.cleaning(reads, snap, place).await
+            {
+                let e = format!(
+                    "this node's copy of snapshot {} is being cleaned: waiting for it",
+                    snap.name_any()
+                );
+                return (Err(e), false);
+            }
+            self.create_lv(reads, rows, source, place, s.vol, lv, desired)
                 .await
         } else {
             Err("the snapshot's copies differ: only the initial node's is used".to_owned())
@@ -1146,9 +1246,10 @@ impl Reconciler {
                 } else {
                     tracing::info!(lv, vg, error = %e, "{why}");
                 }
+                let bytes = storage::desired_bytes(desired.max(smallest_copy(source)), extent);
                 let r = self
                     .lvm
-                    .create(vg, &place.thin, lv, desired, &[storage::NEW_TAG])
+                    .create(vg, &place.thin, lv, bytes, &[storage::NEW_TAG])
                     .await
                     .map_err(|e2| format!("restore failed: {e}; the empty LV failed too: {e2}"));
                 (r, true)
@@ -1193,7 +1294,7 @@ impl Reconciler {
     /// error, and the pass's write carries the entry.
     async fn awaiting_own_entry(&self, s: &Step<'_>, copy: Option<&Copy>) -> bool {
         let Some(c) = copy else { return false };
-        if s.initial_node() || (c.tagged && c.at_size) {
+        if s.initial_node() || c.proven() {
             return false;
         }
         let attached = s
@@ -1244,7 +1345,7 @@ impl Reconciler {
         let mut copy = Copy {
             lv: format!("{}/{}", place.vg, row.name),
             tagged: false,
-            at_size: false,
+            clean: false,
         };
         let Some(snap) = source else {
             return Ok(Some(copy));
@@ -1254,16 +1355,9 @@ impl Reconciler {
         else {
             return Ok(Some(copy));
         };
-        let tag = storage::from_tag(vol_uid, snap_uid);
-        copy.tagged = reads
-            .tags(&self.lvm, &place.vg, &row.name)
-            .await?
-            .contains(&tag);
-        let rows = reads.lvs(&self.lvm, &place.vg).await?;
-        let size =
-            |name: &str| find_in_pool(&rows, name, &place.thin).map(|r| r.map(|r| r.size_bytes));
-        let (mine, theirs) = (size(&row.name)?, size(&snapshot_lv_name(snap))?);
-        copy.at_size = mine.is_some() && mine == theirs;
+        let tags = reads.tags(&self.lvm, &place.vg, &row.name).await?;
+        copy.tagged = tags.contains(&storage::from_tag(vol_uid, snap_uid));
+        copy.clean = storage::tagged_bytes(&tags, storage::CLEAN_TAG_PREFIX).is_some();
         Ok(Some(copy))
     }
 
@@ -1314,7 +1408,7 @@ impl Reconciler {
             let del: Vec<&str> = tags
                 .iter()
                 .map(String::as_str)
-                .filter(|t| drbd::is_md_tag(t) || storage::is_from_tag(t))
+                .filter(|t| drbd::is_md_tag(t) || storage::is_copy_tag(t))
                 .collect();
             let r = self
                 .lvm
@@ -1357,9 +1451,8 @@ impl Reconciler {
     /// the source snapshot in restoredFrom: clearing the bitmap beside an
     /// empty disk would declare it in sync. Without that on every peer it
     /// starts after `init_wait` as the sync source. So it does when this
-    /// node's LV is not `at_snapshot_size`: metadata of another size leaves
-    /// old metadata in the data area. A node whose LV is not this restore's
-    /// copy never starts it.
+    /// node's copy is not clean: its old metadata lies in the data area. A
+    /// node whose LV is not this restore's copy never starts it.
     ///
     /// `identical`: the snapshot's copiesIdentical. Only true clears the
     /// bitmap; false starts as the sync source at once; pending is waited
@@ -1416,9 +1509,9 @@ impl Reconciler {
                 "LV {lv} is not this restore's copy of snapshot {snap}; delete the claim and restore again"
             ));
         }
-        let at_snapshot_size = copy.is_some_and(|c| c.at_size);
+        let clean = copy.is_some_and(|c| c.clean);
         // Copies that differ prove nothing: the peers sync from here.
-        let proving = source.filter(|_| at_snapshot_size && identical != Some(false));
+        let proving = source.filter(|_| clean && identical != Some(false));
         let cached = s.vol.status.as_ref().map_or(&[][..], |st| &st.replicas);
         let mut waiting = unready_peers(s, r, &self.node, proving, cached);
         if proving.is_some() && identical == Some(true) && waiting.is_empty() {
@@ -1449,9 +1542,8 @@ impl Reconciler {
             );
             return Ok(());
         }
-        if source.is_some() && (identical != Some(true) || !at_snapshot_size || !waiting.is_empty())
-        {
-            log_source_start(name, &waiting, at_snapshot_size, identical);
+        if source.is_some() && (identical != Some(true) || !clean || !waiting.is_empty()) {
+            log_source_start(name, &waiting, clean, identical);
             self.drbd_cmd(&argv::start_as_source(name), DRBD_TIMEOUT)
                 .await?;
             self.init_started.remove(name);
@@ -2167,34 +2259,6 @@ impl Step<'_> {
             .is_some_and(is_lost)
     }
 
-    /// The initial node of a restore, restored again this pass after a
-    /// loss, beside a diskful peer whose device is larger than this LV
-    /// gives: at the snapshot's size the attach would be refused and
-    /// nothing grows first. Grown before its metadata, it starts as the
-    /// sync source (no longer at the snapshot's size, so never clear-bitmap).
-    fn regrows(&self, restored_again: bool, lv_bytes: u64) -> bool {
-        if !(restored_again && self.restoring() && self.initial_node()) {
-            return false;
-        }
-        let usable = drbd_config::usable_bytes(lv_bytes, model::keys::PEER_SLOTS);
-        let larger = self.vol.status.iter().flat_map(|st| &st.replicas).any(|e| {
-            e.node != self.mine.node
-                && self
-                    .a
-                    .replicas
-                    .iter()
-                    .any(|p| p.node == e.node && drbd::is_diskful(p))
-                && e.size_bytes.is_some_and(|b| b > usable)
-        });
-        if larger {
-            tracing::warn!(
-                volume = self.vol.name_any(),
-                "restored again beside a grown peer: growing before attach"
-            );
-        }
-        larger
-    }
-
     /// A restore that has not made its first data yet.
     fn restoring(&self) -> bool {
         self.vol.restoring().is_some()
@@ -2209,19 +2273,15 @@ impl Step<'_> {
 
     /// Growth moves the end of the device where internal metadata lives, so
     /// an existing LV grows only under an attached disk (DRBD relocates its
-    /// metadata online) or right after this pass created it. A restore keeps
-    /// its snapshot's size until its disk holds data: fresh metadata then
-    /// lands where the source's was, the copies stay identical, and the
-    /// grown part syncs through the resize.
+    /// metadata online) or right after this pass created it. A restore made
+    /// larger before its first data waits for that data: the old metadata
+    /// would end up in the data area of a copy that counts as proven.
     fn may_grow(&self, created: bool) -> bool {
         let disk = self
             .res
             .and_then(|r| r.devices.get(&VOLUME))
             .and_then(|d| d.disk.as_deref());
-        if self.restoring() {
-            return holds_data(disk);
-        }
-        created || holds_data(disk) || disk == Some("Inconsistent")
+        created || holds_data(disk) || (!self.restoring() && disk == Some("Inconsistent"))
     }
 
     fn initial_node(&self) -> bool {
@@ -2239,16 +2299,12 @@ enum SourceStart {
     NotAllUsable,
 }
 
-fn source_start_cause(
-    waiting: &[&str],
-    at_snapshot_size: bool,
-    identical: Option<bool>,
-) -> SourceStart {
+fn source_start_cause(waiting: &[&str], clean: bool, identical: Option<bool>) -> SourceStart {
     // Differing copies start at once by design: a peer not joined yet
     // syncs whenever it connects.
-    if at_snapshot_size && identical == Some(false) {
+    if clean && identical == Some(false) {
         SourceStart::CopiesDiffer
-    } else if at_snapshot_size && waiting.is_empty() {
+    } else if clean && waiting.is_empty() {
         SourceStart::DigestsPending
     } else {
         SourceStart::NotAllUsable
@@ -2256,10 +2312,10 @@ fn source_start_cause(
 }
 
 /// Differing copies are a known cause; digests still pending past their
-/// bound, a lost peer or a size mismatch deserve a warning.
-fn log_source_start(name: &str, waiting: &[&str], at_snapshot_size: bool, identical: Option<bool>) {
+/// bound, a lost peer or a copy not clean deserve a warning.
+fn log_source_start(name: &str, waiting: &[&str], clean: bool, identical: Option<bool>) {
     let why = "source here, others full-sync";
-    match source_start_cause(waiting, at_snapshot_size, identical) {
+    match source_start_cause(waiting, clean, identical) {
         SourceStart::CopiesDiffer => {
             tracing::info!(volume = name, ?waiting, "snapshot copies differ: {why}");
         }
@@ -2270,7 +2326,7 @@ fn log_source_start(name: &str, waiting: &[&str], at_snapshot_size: bool, identi
             tracing::warn!(
                 volume = name,
                 ?waiting,
-                at_snapshot_size,
+                clean,
                 "copies not all usable: {why}"
             );
         }

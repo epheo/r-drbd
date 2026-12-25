@@ -124,8 +124,9 @@ Rules:
 - A Ready snapshot with fewer holders than its source had replicas (an ack lost) has every node without an ack search for its LV by the uid tag and ack a copy it finds.
 - A snapshot rebuilding a lost status (phase `Discovering`) is waited for: CreateVolume writes nothing until its size is known again, and the replicas of a restore already placed wait for their copies rather than start empty.
   A Lost one is refused: CreateVolume answers FailedPrecondition, and a restore already placed fails with reason `SnapshotLost`.
-- A replicated restore larger than its snapshot starts at the snapshot's size, then grows online; the new area syncs, zero blocks as discards.
-  The claim is usable once the volume is Ready at the requested size.
+- A replicated restore starts at the requested size, also when that is larger than the snapshot: past the snapshot's data every copy holds only zeroes, so nothing has to grow or sync.
+- A restore right after its snapshot first waits until each node has cleaned its copy.
+  A copy that cannot be cleaned is still used, but the volume then syncs in full from the first node.
 - A full thin pool for an empty replica stays an error.
   The first replica must hold its copy: without it the restore does not start.
 - The requested size may be larger than the snapshot; it may not be smaller.

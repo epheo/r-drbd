@@ -614,15 +614,15 @@ async fn drbd_restore_syncs_from_one_copy() {
 
 /// The restore once the copies are proven identical: each member restores
 /// from the snapshot LV and the initial node clears the bitmap, so nothing
-/// but metadata crosses the network and the copies verify equal. Restored
-/// to twice the size, the grown area syncs, mostly as discards.
+/// but metadata crosses the network and the copies verify equal, at the
+/// snapshot's size and at a larger one alike.
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
 async fn drbd_restore_of_proven_copies_uses_every_copy() {
     assert_enabled();
     let h = start().await;
     restore_case(&h, 1, Some(8 * MIB)).await;
-    restore_case(&h, 2, Some(64 * MIB)).await;
+    restore_case(&h, 8, Some(8 * MIB)).await;
 }
 
 /// Restores a 256 MiB snapshot to `factor` times its size. With
@@ -646,7 +646,9 @@ async fn restore_case(h: &Host, factor: u64, max_received: Option<u64>) {
     ])
     .await;
     let tag = agent::storage::snap_tag("uid-rw-snap", source_size, 2);
-    l.snapshot(VG, "rw-src", "rw-src+rw-snap", &[&tag])
+    // Its source has no DRBD metadata: only zeroes follow the marker.
+    let clean = agent::storage::bytes_tag(agent::storage::CLEAN_TAG_PREFIX, source_size);
+    l.snapshot(VG, "rw-src", "rw-src+rw-snap", &[&tag, &clean])
         .await
         .unwrap();
     let mut snap = Snapshot::new(
@@ -707,7 +709,6 @@ async fn restore_case(h: &Host, factor: u64, max_received: Option<u64>) {
         "{:?}",
         g.iter().map(Member::error).collect::<Vec<_>>()
     );
-    // Reported while at the snapshot's size, so before any growth.
     let both = max_received.is_some();
     assert_eq!(proven, [true, both], "the members that used their copy");
     let tags = l.tags(VG).await.unwrap();

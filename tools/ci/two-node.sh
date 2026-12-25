@@ -234,17 +234,18 @@ if [ "$NODES" = 3 ]; then
     [ "$role" = tiebreaker ] || die "$REP: node3 is '$role', not the tiebreaker"
 fi
 
-log "snapshot of replicas 2, restored with no resync"
+log "snapshot of replicas 2, restored to twice its size with no resync"
 pod rep-a node1 rep
 snap rep-snap rep
 handle=$(k get volumesnapshotcontent "$(kn get volumesnapshot rep-snap -o jsonpath='{.status.boundVolumeSnapshotContentName}')" \
     -o jsonpath='{.status.snapshotHandle}')
 identical() { [ "$(k get snapshots.r-drbd.io "$handle" -o jsonpath='{.status.copiesIdentical}')" = true ]; }
 retry 300 "$handle copiesIdentical" identical
-pvc rep-restore r-drbd-replicated 1Gi rep-snap
+pvc rep-restore r-drbd-replicated 2Gi rep-snap
 pod rep-restore node1 rep-restore
 RESTORE=$(volume rep-restore)
 retry 300 "$RESTORE Ready" phase_is "$RESTORE" Ready
+retry 180 "rep-restore has 2 GiB" grew rep-restore 2
 [ "$(read_pattern rep-restore)" = "$sum" ] || die "rep-restore: data differs from the source"
 # DRBD logs every replication state change to the kernel log.
 for n in 1 2; do
@@ -253,6 +254,15 @@ for n in 1 2; do
     if grep -E 'SyncSource|SyncTarget' <<< "$klog"; then die "$RESTORE resynced on node$n"; fi
 done
 gone pod rep-restore
+# The source's DRBD metadata differed between the nodes and lies inside the
+# larger disk: the backing LVs must still hold the same bytes.
+minor=$(k get volumes.r-drbd.io "$RESTORE" -o jsonpath='{.spec.assignment.minor}')
+bytes=$(vm 1 blockdev --getsize64 "/dev/drbd$minor")
+[ "$bytes" -ge $((2 << 30)) ] || die "$RESTORE: $bytes bytes on node1"
+backing_sum() { vm "$1" sh -c "dd if=/dev/$2/$RESTORE bs=4M iflag=direct,count_bytes count=$bytes status=none | sha256sum"; }
+sum1=$(backing_sum 1 ci-devices)
+sum2=$(backing_sum 2 ci-vg)
+[ "$sum1" = "$sum2" ] || die "$RESTORE: the replicas differ: $sum1 $sum2"
 gone pvc rep-restore
 gone volumesnapshot rep-snap
 

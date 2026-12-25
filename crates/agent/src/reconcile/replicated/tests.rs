@@ -14,6 +14,7 @@ use model::{
 };
 
 use super::{DrbdEnv, NOT_OURS};
+use crate::clean;
 use crate::drbd::{Host, argv};
 use crate::events2::Tracker;
 use crate::exec::scripted::{ScriptedExec, code, ok};
@@ -37,6 +38,7 @@ const OWN: &str = "r-drbd.md.uid-1.0";
 const SNAP_UID: &str = "snap-uid-1";
 /// The restore's proof that an LV came from snap-1.
 const FROM: &str = "r-drbd.from.uid-1.snap-uid-1";
+const CLEAN: &str = "r-drbd.clean.1073741824";
 /// The snap tag of the restore source, snap-1 of pvc-0.
 const SOURCE_TAG: &str = "r-drbd.snap.snap-uid-1.1073741824.2";
 /// The uid and snap tag of snap-1 of pvc-1, the round of these tests.
@@ -417,7 +419,7 @@ fn peer_entry(node: &str, restored: bool) -> ReplicaStatus {
 fn expect_restore(x: &ScriptedExec) {
     expect_source_tags(x);
     x.expect(
-        lvm::cmd::restore(VG, "pvc-0+snap-1", "pvc-1", &[NEW, FROM]),
+        lvm::cmd::restore(VG, "pvc-0+snap-1", "pvc-1", &[NEW, FROM, CLEAN]),
         ok(""),
     );
     expect_lvs(x, &[source_lv(), lv(LV_KIB)]);
@@ -425,7 +427,7 @@ fn expect_restore(x: &ScriptedExec) {
 
 /// The source copy carries its Snapshot's tag, read before a restore.
 fn expect_source_tags(x: &ScriptedExec) {
-    expect_lv_tags(x, &[("pvc-0+snap-1", &[SOURCE_TAG])]);
+    expect_lv_tags(x, &[("pvc-0+snap-1", &[SOURCE_TAG, CLEAN])]);
 }
 
 fn empty_create() -> Vec<String> {
@@ -689,7 +691,7 @@ async fn restore_every_holder_from_its_copy() {
         reads(&x, &[source_lv()]);
         expect_restore(&x);
         r.expect_check();
-        expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM])]);
+        expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM, CLEAN])]);
         expect_md_as(&x, own, &[NEW]);
         up_plan(&x);
         let w = r
@@ -728,7 +730,7 @@ async fn restore_starts_without_sync_when_every_peer_restored() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(
         vec![
@@ -758,7 +760,7 @@ async fn restore_falls_back_to_a_full_sync_when_a_peer_did_not_restore() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     r.pass(std::slice::from_ref(&vol), &[source_snapshot()])
         .await;
@@ -766,7 +768,7 @@ async fn restore_falls_back_to_a_full_sync_when_a_peer_did_not_restore() {
 
     tokio::time::sleep(Duration::from_millis(150)).await;
     reads_again(&x, &[source_lv(), lv(LV_KIB)]);
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(
         vec![
@@ -793,7 +795,7 @@ async fn restore_waits_for_its_peers_before_any_uuid_step() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     let vol = with_entries(restored(volume(GIB)), vec![peer_entry("n2", true)]);
     r.pass(&[vol], &[source_snapshot()]).await;
@@ -804,7 +806,7 @@ async fn restore_waits_for_its_peers_before_any_uuid_step() {
         "change peer-device name:pvc-1 conn-name:n2 volume:0 replication:Established peer-disk:Inconsistent",
     ]);
     reads_again(&x, &[source_lv(), lv(LV_KIB)]);
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     let vol = with_entries(restored(volume(GIB)), vec![peer_entry("n2", false)]);
     r.pass(&[vol], &[source_snapshot()]).await;
@@ -831,7 +833,7 @@ async fn a_peer_restores_its_copy_while_digests_are_pending() {
     reads(&x, &[source_lv()]);
     expect_restore(&x);
     r.expect_check();
-    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM, CLEAN])]);
     expect_md_as(&x, "r-drbd.md.uid-1.1", &[NEW]);
     up_plan(&x);
     let w = r
@@ -858,7 +860,7 @@ async fn pending_digests_past_their_bound_start_as_the_source() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     r.pass(std::slice::from_ref(&vol), &[pending_snapshot()])
         .await;
@@ -868,7 +870,7 @@ async fn pending_digests_past_their_bound_start_as_the_source() {
 
     tokio::time::sleep(Duration::from_millis(150)).await;
     reads_again(&x, &[source_lv(), lv(LV_KIB)]);
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(start_argv("--force-resync"), ok(""));
     r.pass(&[vol], &[pending_snapshot()]).await;
@@ -885,7 +887,7 @@ async fn digests_proven_within_their_bound_clear_the_bitmap() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     r.pass(std::slice::from_ref(&vol), &[pending_snapshot()])
         .await;
@@ -894,7 +896,7 @@ async fn digests_proven_within_their_bound_clear_the_bitmap() {
     let mut snap = pending_snapshot();
     snap.status.as_mut().unwrap().copies_identical = Some(true);
     reads_again(&x, &[source_lv(), lv(LV_KIB)]);
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(start_argv("--clear-bitmap"), ok(""));
     r.pass(&[vol], &[snap]).await;
@@ -913,7 +915,7 @@ async fn differing_copies_start_as_the_source_at_once() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(start_argv("--force-resync"), ok(""));
     let vol = with_entries(restored(volume(GIB)), vec![peer_entry("n2", true)]);
@@ -930,30 +932,179 @@ fn restored_peer(kib: u64) -> ReplicaStatus {
     }
 }
 
+/// Full size before its metadata, so nothing grows or syncs later.
 #[tokio::test]
-async fn larger_restore_starts_at_the_snapshot_size_then_grows() {
+async fn larger_restore_starts_at_its_full_size() {
     let mut r = Rig::new(&[], FakeHost::default());
     r.rec.drbd.copies_identical = proven;
     let x = r.x.clone();
-    let vol = |peer_kib| with_entries(restored(volume(2 * GIB)), vec![restored_peer(peer_kib)]);
-    // At the snapshot's size: no size on the lvcreate, no lvextend.
+    let vol = with_entries(restored(volume(2 * GIB)), vec![restored_peer(LV2_KIB)]);
     reads(&x, &[source_lv()]);
     expect_restore(&x);
+    x.expect(lvm::cmd::extend(VG, "pvc-1", LV2_KIB * 1024), ok(""));
+    expect_lvs(&x, &[source_lv(), lv(LV2_KIB)]);
     r.expect_check();
-    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM, CLEAN])]);
     expect_md(&x, &[NEW]);
     up_plan(&x);
-    let w = r.pass(&[vol(LV_KIB)], &[source_snapshot()]).await;
+    let w = r
+        .pass(std::slice::from_ref(&vol), &[source_snapshot()])
+        .await;
     let e = entry_of(&w);
-    assert_eq!(e.allocated_bytes, Some(LV_KIB * 1024));
-    assert_eq!(
-        e.observed_generation, None,
-        "not applied at the snapshot size"
-    );
-    assert!(!seen(&x, "lvextend"));
+    assert_eq!(e.allocated_bytes, Some(LV2_KIB * 1024));
+    assert_eq!(e.observed_generation, Some(3), "applied in one pass");
+    assert_eq!(e.restored_from.as_deref(), Some("snap-1"));
 
-    // Up, Inconsistent beside a restored n2: the bitmap is cleared at the
-    // snapshot size; the resize waits for n2's LV.
+    r.feed(
+        &up("Inconsistent", "Inconsistent")
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    *r.host.sectors.lock().unwrap() = 2 * GIB / 512;
+    reads_again(&x, &[source_lv(), lv(LV2_KIB)]);
+    r.expect_sweep();
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
+    dry(&x, "");
+    x.expect(argv::start_without_sync("pvc-1"), ok(""));
+    r.pass(&[vol], &[source_snapshot()]).await;
+    assert!(!seen(&x, "resize") && !seen(&x, "--force-resync"));
+}
+
+/// A crash after the lvcreate, or after create-md with a larger size asked
+/// for since: growing that LV could leave metadata in its data area.
+#[tokio::test]
+async fn a_restored_lv_without_metadata_is_cut_again_not_grown() {
+    let mut r = Rig::new(&[], FakeHost::default());
+    r.rec.drbd.copies_identical = proven;
+    let x = r.x.clone();
+    let vol = with_entries(restored(volume(2 * GIB)), vec![restored_peer(LV2_KIB)]);
+    let both = [source_lv(), lv(LV_KIB)];
+    reads(&x, &both);
+    expect_lv_tags(
+        &x,
+        &[
+            ("pvc-0+snap-1", &[SOURCE_TAG, CLEAN]),
+            ("pvc-1", &[NEW, FROM, CLEAN]),
+        ],
+    );
+    expect_lvs(&x, &both);
+    x.expect(lvm::cmd::remove(VG, "pvc-1"), ok(""));
+    expect_lvs(&x, &[source_lv()]);
+    expect_restore(&x);
+    x.expect(lvm::cmd::extend(VG, "pvc-1", LV2_KIB * 1024), ok(""));
+    expect_lvs(&x, &[source_lv(), lv(LV2_KIB)]);
+    r.expect_check();
+    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM, CLEAN])]);
+    expect_md(&x, &[NEW]);
+    up_plan(&x);
+    let e = entry_of(&r.pass(&[vol], &[source_snapshot()]).await);
+    assert_eq!(e.last_error, None);
+    assert_eq!(e.allocated_bytes, Some(LV2_KIB * 1024));
+}
+
+/// With metadata on it, it keeps its size until its first data.
+#[tokio::test]
+async fn a_restore_made_larger_before_its_first_data_grows_after_it() {
+    let mut r = Rig::new(&up("Inconsistent", "Inconsistent"), up_host());
+    r.rec.drbd.copies_identical = proven;
+    let x = r.x.clone();
+    let vol = with_entries(restored(volume(2 * GIB)), vec![restored_peer(LV_KIB)]);
+    let tags: &[(&str, &[&str])] = &[("pvc-1", &[OWN, FROM, CLEAN])];
+    reads(&x, &[source_lv(), lv(LV_KIB)]);
+    expect_lv_tags(&x, tags);
+    r.expect_check();
+    r.expect_sweep();
+    dry(&x, "");
+    x.expect(argv::start_without_sync("pvc-1"), ok(""));
+    let w = r
+        .pass(std::slice::from_ref(&vol), &[source_snapshot()])
+        .await;
+    assert_eq!(entry_of(&w).observed_generation, None);
+    assert!(!seen(&x, "lvextend") && !seen(&x, "lvremove"));
+
+    r.feed(&[
+        "change device name:pvc-1 volume:0 disk:UpToDate",
+        "change peer-device name:pvc-1 conn-name:n2 volume:0 peer-disk:UpToDate",
+    ]);
+    reads_again(&x, &[source_lv(), lv(LV_KIB)]);
+    expect_lv_tags(&x, tags);
+    x.expect(lvm::cmd::extend(VG, "pvc-1", LV2_KIB * 1024), ok(""));
+    expect_lvs(&x, &[source_lv(), lv(LV2_KIB)]);
+    expect_lv_tags(&x, tags);
+    dry(&x, "");
+    r.pass(&[vol], &[source_snapshot()]).await;
+}
+
+#[derive(Debug, Default)]
+struct FakeCleaner {
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl clean::Cleaner for FakeCleaner {
+    async fn clean(&self, _: &clean::Job) -> Result<(), String> {
+        if self.fail { Err("no".into()) } else { Ok(()) }
+    }
+}
+
+/// Neither an unclean copy nor an empty LV while the cleaning runs.
+#[tokio::test]
+async fn a_restore_waits_while_its_copy_is_cleaned() {
+    for node in ["n1", "n2"] {
+        let mut r = Rig::on(node, &[], FakeHost::default());
+        r.rec.drbd.copies_identical = |_| None;
+        r.rec.cleanings = clean::Cleanings::new(Arc::new(FakeCleaner::default()), None);
+        let x = r.x.clone();
+        reads(&x, &[source_lv()]);
+        expect_lv_tags(&x, &[("pvc-0+snap-1", &[SOURCE_TAG])]);
+        expect_lvs(&x, &[source_lv()]);
+        let w = r
+            .pass_pools(
+                &[pool_on(node)],
+                &[restored(volume(GIB))],
+                &[source_snapshot()],
+            )
+            .await;
+        let err = entry_of(&w).last_error.unwrap();
+        assert!(err.contains("is being cleaned"), "{err}");
+        assert!(!seen(&x, "lvcreate"));
+    }
+}
+
+/// A copy that cannot be cleaned still serves, without a proof: the
+/// restore syncs, whatever the digests say later.
+#[tokio::test]
+async fn a_copy_that_cannot_be_cleaned_is_restored_unproven() {
+    let mut r = Rig::new(&[], FakeHost::default());
+    r.rec.drbd.copies_identical = proven;
+    r.rec.drbd.init_wait = Duration::ZERO;
+    r.rec.cleanings = clean::Cleanings::new(Arc::new(FakeCleaner { fail: true }), None);
+    let failed = clean::Job {
+        uid: SNAP_UID.into(),
+        snapshot: "snap-1".into(),
+        vg: VG.into(),
+        lv: "pvc-0+snap-1".into(),
+    };
+    while r.rec.cleanings.want(failed.clone()) == clean::Cleaning::Pending {
+        tokio::task::yield_now().await;
+    }
+    let x = r.x.clone();
+    let vol = with_entries(restored(volume(GIB)), vec![peer_entry("n2", true)]);
+    reads(&x, &[source_lv()]);
+    expect_lv_tags(&x, &[("pvc-0+snap-1", &[SOURCE_TAG])]);
+    let from: &[&str] = &["r-drbd.new", FROM];
+    x.expect(lvm::cmd::restore(VG, "pvc-0+snap-1", "pvc-1", from), ok(""));
+    expect_lvs(&x, &[source_lv(), lv(LV_KIB)]);
+    r.expect_check();
+    expect_lv_tags(&x, &[("pvc-1", from)]);
+    expect_md(&x, &[NEW]);
+    up_plan(&x);
+    let w = r
+        .pass(std::slice::from_ref(&vol), &[source_snapshot()])
+        .await;
+    assert_eq!(entry_of(&w).restored_from, None);
+
     r.feed(
         &up("Inconsistent", "Inconsistent")
             .iter()
@@ -963,33 +1114,40 @@ async fn larger_restore_starts_at_the_snapshot_size_then_grows() {
     *r.host.sectors.lock().unwrap() = NET_SECTORS;
     reads_again(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    let own: &[&str] = &[OWN, FROM];
+    expect_lv_tags(&x, &[("pvc-1", own)]);
     dry(&x, "");
-    x.expect(argv::start_without_sync("pvc-1"), ok(""));
-    let w = r.pass(&[vol(LV_KIB)], &[source_snapshot()]).await;
-    assert_eq!(entry_of(&w).observed_generation, None);
+    x.expect(argv::start_as_source("pvc-1"), ok(""));
+    r.pass(&[vol], &[source_snapshot()]).await;
+    assert!(!seen(&x, "--clear-bitmap"));
+}
 
-    // UpToDate: the LV grows to the gross size.
-    r.feed(&[
-        "change device name:pvc-1 volume:0 disk:UpToDate",
-        "change peer-device name:pvc-1 conn-name:n2 volume:0 peer-disk:UpToDate",
-    ]);
-    reads_again(&x, &[source_lv(), lv(LV_KIB)]);
-    x.expect(lvm::cmd::extend(VG, "pvc-1", LV2_KIB * 1024), ok(""));
+/// The image's data may end past the size asked for: an empty replica is
+/// never smaller than the smallest copy.
+#[tokio::test]
+async fn an_empty_replica_is_never_smaller_than_the_image() {
+    let mut r = Rig::on("n2", &[], FakeHost::default());
+    let x = r.x.clone();
+    let mut snap = source_snapshot();
+    for (a, kib) in snap
+        .status
+        .as_mut()
+        .unwrap()
+        .acks
+        .iter_mut()
+        .zip([LV2_KIB + 4096, LV2_KIB])
+    {
+        a.lv_bytes = Some(kib * 1024);
+    }
+    reads(&x, &[source_lv()]);
+    x.expect(
+        lvm::cmd::create_thin(VG, THIN, "pvc-1", LV2_KIB * 1024, &[NEW]),
+        ok(""),
+    );
     expect_lvs(&x, &[source_lv(), lv(LV2_KIB)]);
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
-    dry(&x, "");
-    let w = r.pass(&[vol(LV_KIB)], &[source_snapshot()]).await;
-    assert_eq!(entry_of(&w).observed_generation, None, "resize waits");
-
-    // n2 grew too: the lowest node id resizes, and the new area syncs.
-    reads_again(&x, &[source_lv(), lv(LV2_KIB)]);
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
-    x.expect(argv::resize("pvc-1"), ok(""));
-    dry(&x, "");
-    let w = r.pass(&[vol(LV2_KIB)], &[source_snapshot()]).await;
-    assert_eq!(entry_of(&w).observed_generation, Some(3));
-    assert!(!seen(&x, "--assume-clean") && !seen(&x, "--force-resync"));
+    let e = n2_restore_pass(&mut r, &[snap]).await;
+    assert_eq!(e.last_error, None);
+    assert_eq!(e.allocated_bytes, Some(LV2_KIB * 1024));
 }
 
 #[tokio::test]
@@ -1041,25 +1199,6 @@ async fn resize_waits_for_the_resync_to_end() {
     assert!(seen(&x, "resize"));
 }
 
-#[tokio::test]
-async fn restore_never_clears_the_bitmap_when_its_lv_is_not_at_the_snapshot_size() {
-    // Every peer restored and connected, but this LV is larger than its
-    // snapshot LV, or the snapshot LV is not in the report.
-    for rows in [vec![source_lv(), lv(LV2_KIB)], vec![lv(LV_KIB)]] {
-        let mut r = Rig::new(&up("Inconsistent", "Inconsistent"), up_host());
-        let x = r.x.clone();
-        reads(&x, &rows);
-        r.expect_check();
-        r.expect_sweep();
-        expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
-        dry(&x, "");
-        x.expect(argv::start_as_source("pvc-1"), ok(""));
-        let vol = with_entries(restored(volume(GIB)), vec![peer_entry("n2", true)]);
-        r.pass(&[vol], &[source_snapshot()]).await;
-        assert!(!seen(&x, "--clear-bitmap"));
-    }
-}
-
 /// n2 (not the initial node) with its restored LV up; returns its entry.
 async fn restored_from_on_n2(
     vol: Volume,
@@ -1090,10 +1229,14 @@ async fn restored_from_on_n2(
 async fn restored_from_is_reported_from_the_tag_only_while_the_snapshot_exists() {
     const N2: &str = "r-drbd.md.uid-1.1";
     let vol = || restored(volume(GIB));
-    let e = restored_from_on_n2(vol(), &[source_snapshot()], Some(&[N2, FROM])).await;
+    let e = restored_from_on_n2(vol(), &[source_snapshot()], Some(&[N2, FROM, CLEAN])).await;
     assert_eq!(e.restored_from.as_deref(), Some("snap-1"));
     // No tag: an LV made empty.
     let e = restored_from_on_n2(vol(), &[source_snapshot()], Some(&[N2])).await;
+    assert_eq!(e.restored_from, None);
+    // Cut from a copy that was not clean.
+    let unclean: &[&str] = &[N2, FROM];
+    let e = restored_from_on_n2(vol(), &[source_snapshot()], Some(unclean)).await;
     assert_eq!(e.restored_from, None);
     // The Snapshot is a new object of the same name: absent, LVM is not read.
     let mut other = source_snapshot();
@@ -1185,7 +1328,7 @@ async fn restore_peer_without_its_copy_starts_empty_and_full_syncs() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(argv::start_as_source("pvc-1"), ok(""));
     let n2 = ReplicaStatus {
@@ -1230,6 +1373,7 @@ async fn restore_peer_falls_back_on_any_restore_failure_but_not_a_full_pool() {
     r.rec.drbd.copies_identical = proven;
     let x = r.x.clone();
     reads(&x, &[source_lv()]);
+    expect_source_tags(&x);
     expect_create(&x, &[source_lv()]);
     expect_source_tags(&x);
     let e = n2_restore_pass(&mut r, &[snap]).await;
@@ -1242,7 +1386,7 @@ async fn restore_peer_falls_back_on_any_restore_failure_but_not_a_full_pool() {
     reads(&x, &[source_lv()]);
     expect_source_tags(&x);
     x.expect(
-        lvm::cmd::restore(VG, "pvc-0+snap-1", "pvc-1", &[NEW, FROM]),
+        lvm::cmd::restore(VG, "pvc-0+snap-1", "pvc-1", &[NEW, FROM, CLEAN]),
         code(5, "", "lvcreate failed"),
     );
     expect_create(&x, &[source_lv()]);
@@ -1310,7 +1454,7 @@ async fn a_restore_of_differing_copies_syncs_from_one_copy() {
         reads(&x, &[source_lv(), lv(LV_KIB)]);
         r.expect_check();
         r.expect_sweep();
-        expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+        expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
         dry(&x, "");
         x.expect(argv::start_as_source("pvc-1"), ok(""));
         let vol = with_entries(restored(volume(GIB)), vec![peer_entry("n2", true)]);
@@ -1330,7 +1474,7 @@ async fn degraded_restore_starts_without_quorum() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(argv::start_as_source("pvc-1"), ok(""));
     r.pass(&[restored(volume(GIB))], &[source_snapshot()]).await;
@@ -1338,10 +1482,9 @@ async fn degraded_restore_starts_without_quorum() {
 }
 
 #[tokio::test]
-async fn initial_node_lost_during_the_grow_starts_as_source() {
-    // n1 lost its LV while the grown area synced; n2 is Inconsistent at the
-    // grown size. n1 restores its copy again and, the loss still on record,
-    // takes the timeout path as the sync source.
+async fn initial_node_lost_before_its_first_data_starts_as_source() {
+    // n2 is Inconsistent without a copy. n1 restores its own again and, the
+    // loss still on record, takes the timeout path as the sync source.
     let mut r = Rig::new(&up("Diskless", "Inconsistent"), up_host());
     r.rec.drbd.init_wait = Duration::ZERO;
     let x = r.x.clone();
@@ -1357,8 +1500,10 @@ async fn initial_node_lost_during_the_grow_starts_as_source() {
     let vol = |me: ReplicaStatus| with_entries(restored(volume(2 * GIB)), vec![me, n2.clone()]);
     reads(&x, &[source_lv()]);
     expect_restore(&x);
+    x.expect(lvm::cmd::extend(VG, "pvc-1", LV2_KIB * 1024), ok(""));
+    expect_lvs(&x, &[source_lv(), lv(LV2_KIB)]);
     r.expect_check();
-    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM, CLEAN])]);
     expect_md(&x, &[NEW]);
     dry(&x, PLAN);
     x.expect(argv::adjust("pvc-1"), code(10, "", "attach failed"));
@@ -1370,77 +1515,13 @@ async fn initial_node_lost_during_the_grow_starts_as_source() {
     );
 
     r.feed(&["change device name:pvc-1 volume:0 disk:Inconsistent"]);
-    reads_again(&x, &[source_lv(), lv(LV_KIB)]);
+    reads_again(&x, &[source_lv(), lv(LV2_KIB)]);
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(argv::start_as_source("pvc-1"), ok(""));
     r.pass(&[vol(e)], &[source_snapshot()]).await;
     assert!(!seen(&x, "--clear-bitmap"));
-}
-
-/// n1 lost its reported LV; n2 is Inconsistent with a device of
-/// `peer_bytes`.
-fn lost_beside(peer_bytes: u64) -> (Volume, ReplicaStatus) {
-    let n1 = ReplicaStatus {
-        allocated_bytes: Some(LV2_KIB * 1024),
-        ..reported()
-    };
-    let n2 = ReplicaStatus {
-        allocated_bytes: Some(LV2_KIB * 1024),
-        size_bytes: Some(peer_bytes),
-        ..peer_entry("n2", false)
-    };
-    (
-        with_entries(restored(volume(2 * GIB)), vec![n1, n2.clone()]),
-        n2,
-    )
-}
-
-#[tokio::test]
-async fn restored_again_beside_a_grown_peer_grows_first_and_starts_as_source() {
-    let mut r = Rig::new(&up("Diskless", "Inconsistent"), up_host());
-    r.rec.drbd.init_wait = Duration::ZERO;
-    let x = r.x.clone();
-    let (vol, n2) = lost_beside(2 * GIB);
-    reads(&x, &[source_lv()]);
-    expect_restore(&x);
-    // Grown before create-md, so the metadata lands at the gross end.
-    x.expect(lvm::cmd::extend(VG, "pvc-1", LV2_KIB * 1024), ok(""));
-    expect_lvs(&x, &[source_lv(), lv(LV2_KIB)]);
-    r.expect_check();
-    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM])]);
-    expect_md(&x, &[NEW]);
-    up_plan(&x);
-    let w = r.pass(&[vol], &[source_snapshot()]).await;
-    let e = entry_of(&w);
-    assert_eq!(e.last_error, None);
-
-    // Up and Inconsistent: not at the snapshot's size, so the sync source.
-    r.feed(&["change device name:pvc-1 volume:0 disk:Inconsistent"]);
-    reads_again(&x, &[source_lv(), lv(LV2_KIB)]);
-    r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
-    dry(&x, "");
-    x.expect(argv::start_as_source("pvc-1"), ok(""));
-    let vol = with_entries(restored(volume(2 * GIB)), vec![e, n2]);
-    r.pass(&[vol], &[source_snapshot()]).await;
-    assert!(!seen(&x, "--clear-bitmap"));
-}
-
-#[tokio::test]
-async fn restored_again_without_a_grown_peer_stays_at_the_snapshot_size() {
-    let mut r = Rig::new(&up("Diskless", "Inconsistent"), up_host());
-    let x = r.x.clone();
-    let (vol, _) = lost_beside(NET_SECTORS * 512);
-    reads(&x, &[source_lv()]);
-    expect_restore(&x);
-    r.expect_check();
-    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM])]);
-    expect_md(&x, &[NEW]);
-    up_plan(&x);
-    r.pass(&[vol], &[source_snapshot()]).await;
-    assert!(!seen(&x, "lvextend"));
 }
 
 #[tokio::test]
@@ -1515,7 +1596,7 @@ async fn initial_node_clears_the_bitmap_only_on_the_live_proof() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(argv::start_as_source("pvc-1"), ok(""));
     r.pass(std::slice::from_ref(&cached), &[source_snapshot()])
@@ -1531,7 +1612,7 @@ async fn initial_node_clears_the_bitmap_only_on_the_live_proof() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     r.pass(std::slice::from_ref(&cached), &[source_snapshot()])
         .await;
@@ -1545,7 +1626,7 @@ async fn initial_node_clears_the_bitmap_only_on_the_live_proof() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(argv::start_without_sync("pvc-1"), ok(""));
     r.pass(&[cached], &[source_snapshot()]).await;
@@ -1563,7 +1644,7 @@ async fn a_stale_peer_entry_never_clears_the_bitmap() {
         reads(&x, &[source_lv(), lv(LV_KIB)]);
         r.expect_check();
         r.expect_sweep();
-        expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+        expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
         dry(&x, "");
         x.expect(argv::start_as_source("pvc-1"), ok(""));
         let n2 = ReplicaStatus {
@@ -1588,8 +1669,8 @@ async fn stale_lv_with_another_volumes_from_tag_is_made_new_and_not_a_copy() {
     let x = r.x.clone();
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
-    expect_lv_tags(&x, &[("pvc-1", &[OLD_MD, OLD_FROM])]);
-    expect_change(&x, "pvc-1", &[NEW], &[OLD_MD, OLD_FROM]);
+    expect_lv_tags(&x, &[("pvc-1", &[OLD_MD, OLD_FROM, CLEAN])]);
+    expect_change(&x, "pvc-1", &[NEW], &[OLD_MD, OLD_FROM, CLEAN]);
     expect_md_as(&x, N2, &[NEW]);
     up_plan(&x);
     let w = r
@@ -1603,29 +1684,6 @@ async fn stale_lv_with_another_volumes_from_tag_is_made_new_and_not_a_copy() {
     assert_eq!((e.last_error, e.restored_from), (None, None));
     // Without its report, the initial node force-resyncs: see
     // restore_falls_back_to_a_full_sync_when_a_peer_did_not_restore.
-}
-
-#[tokio::test]
-async fn restore_peer_larger_than_its_snapshot_reports_no_restored_from() {
-    const N2: &str = "r-drbd.md.uid-1.1";
-    let mut lines = up("Inconsistent", "Inconsistent");
-    lines[1] = "exists connection name:pvc-1 peer-node-id:0 conn-name:n1 connection:Connected role:Secondary".into();
-    lines[4] = "exists peer-device name:pvc-1 peer-node-id:0 conn-name:n1 volume:0 replication:Established peer-disk:Inconsistent".into();
-    let mut r = Rig::on("n2", &lines, up_host());
-    let x = r.x.clone();
-    reads(&x, &[source_lv(), lv(LV2_KIB)]);
-    r.expect_check();
-    r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[N2, FROM])]);
-    dry(&x, "");
-    let w = r
-        .pass_pools(
-            &[pool_on("n2")],
-            &[restored(volume(GIB))],
-            &[source_snapshot()],
-        )
-        .await;
-    assert_eq!(entry_of(&w).restored_from, None);
 }
 
 #[tokio::test]
@@ -1713,7 +1771,7 @@ async fn snapshot_lv_is_kept_while_a_restore_here_is_not_initialized() {
     reads(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_check();
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     let vol = restored(volume(GIB));
     let w = r
@@ -2226,8 +2284,8 @@ async fn node_leaving_the_assignment_keeps_its_data() {
     x.expect(argv::down("pvc-1"), ok(""))
         .expect(argv::status("pvc-1"), code(10, "", ""));
     // The bytes stay, the proof of ownership goes.
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, "other"])]);
-    expect_change(&x, "pvc-1", &[], &[OWN, FROM]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN, "other"])]);
+    expect_change(&x, "pvc-1", &[], &[OWN, FROM, CLEAN]);
     let w = r.pass(&[with_entries(v, vec![reported()])], &[]).await;
     assert!(
         w.iter()
@@ -3050,7 +3108,7 @@ async fn restore_lost_before_initialized_is_restored_again() {
     reads(&x, &[source_lv()]);
     expect_restore(&x);
     r.expect_check();
-    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[NEW, FROM, CLEAN])]);
     expect_md(&x, &[NEW]);
     up_plan(&x);
     let vol = with_entries(
@@ -3075,7 +3133,7 @@ async fn restore_lost_before_initialized_is_restored_again() {
     *r.host.sectors.lock().unwrap() = NET_SECTORS;
     reads_again(&x, &[source_lv(), lv(LV_KIB)]);
     r.expect_sweep();
-    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM])]);
+    expect_lv_tags(&x, &[("pvc-1", &[OWN, FROM, CLEAN])]);
     dry(&x, "");
     x.expect(argv::start_without_sync("pvc-1"), ok(""));
     r.pass(
