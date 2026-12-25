@@ -157,7 +157,7 @@ fn changes_put_options_before_names() {
     );
     for (writable, p, other) in [
         (true, "rw", r#"lv_permissions="read-only""#),
-        (false, "r", r#"lv_permissions="writeable""#),
+        (false, "r", r#"lv_permissions!="read-only""#),
     ] {
         assert_eq!(
             cmd::set_writable("vg1", "snap-1", writable),

@@ -257,12 +257,13 @@ pub fn deactivate(vg: &str, lv: &str) -> Vec<String> {
 }
 
 /// Selects only an LV of the other permission: lvchange fails on one that
-/// has it already.
+/// has it already. Never by "writeable": an inactive LV reports read-only
+/// or, when it is writable, "unknown".
 pub fn set_writable(vg: &str, lv: &str, writable: bool) -> Vec<String> {
     let (p, other) = if writable {
         ("rw", r#"lv_permissions="read-only""#)
     } else {
-        ("r", r#"lv_permissions="writeable""#)
+        ("r", r#"lv_permissions!="read-only""#)
     };
     lvm(
         "lvchange",
