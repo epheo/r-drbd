@@ -1608,8 +1608,8 @@ fn initialized_signal() {
         alive_across: &|_, _| true,
     };
     assert!(!init(&r, &stale));
-    // Below its size before the first Ready (a restore growing from its
-    // snapshot's size): not Ready, not initialized.
+    // Below its size before the first Ready (a restore made larger
+    // while it starts): not Ready, not initialized.
     let st = status(VolumePhase::Provisioning, r.clone());
     let s = aggregate(2 * G, &two, Some(&st), &|_| true);
     assert_eq!(

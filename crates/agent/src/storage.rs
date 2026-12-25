@@ -471,8 +471,10 @@ pub fn from_tag(volume_uid: &str, snapshot_uid: &str) -> String {
     format!("{FROM_TAG_PREFIX}{volume_uid}.{snapshot_uid}")
 }
 
-pub fn is_from_tag(tag: &str) -> bool {
-    tag.starts_with(FROM_TAG_PREFIX)
+/// A tag that says what a restored LV holds: void once the LV is made new
+/// or left behind.
+pub fn is_copy_tag(tag: &str) -> bool {
+    tag.starts_with(FROM_TAG_PREFIX) || tag.starts_with(CLEAN_TAG_PREFIX)
 }
 
 pub const SNAP_TAG_PREFIX: &str = "r-drbd.snap.";
@@ -512,7 +514,8 @@ pub fn is_snap_tag(tag: &str) -> bool {
 /// On a snapshot LV: its cleaning started, and its data ends at this byte.
 /// The superblock that said so may be gone.
 pub const CLEANING_TAG_PREFIX: &str = "r-drbd.cleaning.";
-/// On a snapshot LV: everything from this byte to its end is zero.
+/// Everything from this byte to the LV's end is zero: on a snapshot LV once
+/// cleaned, and on a restored LV as it was cut from a clean one.
 pub const CLEAN_TAG_PREFIX: &str = "r-drbd.clean.";
 
 pub fn bytes_tag(prefix: &str, bytes: u64) -> String {

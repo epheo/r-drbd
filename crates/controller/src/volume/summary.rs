@@ -283,7 +283,7 @@ pub(super) fn join_errors(m: String, errors: &[String]) -> String {
 }
 
 /// Phase, Ready and Degraded with every replica up. A volume below its size
-/// before its first Ready (a restore grows from its snapshot's size) is not
+/// before its first Ready (a restore made larger while it starts) is not
 /// Ready yet, so it is not initialized and CreateVolume waits; once Ready,
 /// an expand keeps it Ready.
 pub(super) fn all_up(

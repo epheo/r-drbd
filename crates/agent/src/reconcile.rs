@@ -1001,6 +1001,7 @@ impl Reconciler {
                     Err(LV_LOST.to_owned())
                 } else {
                     self.create_lv(
+                        reads,
                         &rows,
                         source_snapshot(vol, snapshots),
                         place,
@@ -1065,8 +1066,10 @@ impl Reconciler {
 
     /// Create or restore a missing LV. A DRBD backing LV carries the new tag
     /// from lvcreate on, so it never exists untagged.
+    #[allow(clippy::too_many_arguments)]
     async fn create_lv(
         &self,
+        reads: &mut Reads,
         rows: &[Lv],
         source: Option<&Snapshot>,
         place: &Place,
@@ -1093,7 +1096,7 @@ impl Reconciler {
                 None
             };
             let tags: Vec<&str> = tags.iter().copied().chain(from.as_deref()).collect();
-            return self.restore(rows, place, snap, lv, &tags).await;
+            return self.restore(reads, rows, place, snap, lv, &tags).await;
         }
         tracing::info!(lv, vg = place.vg, bytes = desired, "creating volume LV");
         self.lvm
@@ -1114,6 +1117,7 @@ impl Reconciler {
     /// A missing source is an error, never an empty LV: the caller asked for data.
     async fn restore(
         &self,
+        reads: &mut Reads,
         rows: &[Lv],
         place: &Place,
         snap: &Snapshot,
@@ -1148,19 +1152,25 @@ impl Reconciler {
             ));
         }
         let vg = place.vg.as_str();
-        let tagged = self.lvm.tags(vg).await.map_err(|e| e.to_string())?;
-        let source_tags = tagged.get(&source).map_or(&[][..], Vec::as_slice);
+        let source_tags = reads.tagged(&self.lvm, vg, &source).await?.tags;
         let uid = snap.metadata.uid.as_deref().unwrap_or_default();
-        if !matches!(snap_tags(source_tags, uid), SnapTags::Own(_)) {
+        if !matches!(snap_tags(&source_tags, uid), SnapTags::Own(_)) {
             return Err(format!(
                 "snapshot LV {vg}/{source} has no tag of this snapshot: not its copy"
             ));
         }
+        // What the source's clean tag says holds for the copy as well; a
+        // local volume, restored without tags, has no use for it.
+        let clean = source_tags
+            .iter()
+            .map(String::as_str)
+            .find(|t| !tags.is_empty() && t.starts_with(storage::CLEAN_TAG_PREFIX));
+        let tags: Vec<&str> = tags.iter().copied().chain(clean).collect();
         tracing::info!(lv, source, vg, "restoring volume LV from snapshot");
         // LVM copies no tags to a thin snapshot, so the copy never carries
         // the snap tag; the host suite checks it.
         self.lvm
-            .restore(vg, &source, lv, tags)
+            .restore(vg, &source, lv, &tags)
             .await
             .map_err(|e| e.to_string())
     }
@@ -1808,7 +1818,7 @@ impl Reconciler {
             .await?
             .into_iter()
             .filter(|t| {
-                crate::drbd::is_md_tag(t) || t == storage::NEW_TAG || storage::is_from_tag(t)
+                crate::drbd::is_md_tag(t) || t == storage::NEW_TAG || storage::is_copy_tag(t)
             })
             .collect();
         tracing::info!(lv, origin, vg = place.vg, "taking snapshot");
