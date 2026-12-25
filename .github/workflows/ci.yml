@@ -18,8 +18,11 @@ on:
       lane:
         description: Lanes to run
         type: choice
-        options: [all, checks, host-suite, two-node]
+        options: [all, checks, host-suite, two-node, faults]
         default: all
+      upgrade-from:
+        description: The build the faults lane upgrades from, a tag of the image; empty takes the one deploy/base pins
+        default: ""
 permissions:
   contents: read
 concurrency:
@@ -37,6 +40,7 @@ jobs:
       checks: ${{ steps.diff.outputs.checks }}
       host-suite: ${{ steps.diff.outputs.host-suite }}
       two-node: ${{ steps.diff.outputs.two-node }}
+      faults: ${{ steps.diff.outputs.faults }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -63,12 +67,14 @@ jobs:
           checks=$code
           host=$vm
           two=$vm
+          faults=$vm
           case $LANE in
-            checks) host=false two=false ;;
-            host-suite) checks=false two=false ;;
-            two-node) checks=false host=false ;;
+            checks) host=false two=false faults=false ;;
+            host-suite) checks=false two=false faults=false ;;
+            two-node) checks=false host=false faults=false ;;
+            faults) checks=false host=false two=false ;;
           esac
-          printf 'checks=%s\nhost-suite=%s\ntwo-node=%s\n' "$checks" "$host" "$two" | tee -a "$GITHUB_OUTPUT"
+          printf 'checks=%s\nhost-suite=%s\ntwo-node=%s\nfaults=%s\n' "$checks" "$host" "$two" "$faults" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     needs: changes
@@ -178,6 +184,7 @@ jobs:
     if: >-
       needs.changes.outputs.checks == 'true' || needs.changes.outputs.host-suite == 'true'
       || needs.changes.outputs.two-node == 'true'
+      || needs.changes.outputs.faults == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -241,7 +248,10 @@ jobs:
   # that needs a new disk hands its own to the lanes as a run artifact.
   vm-disk:
     needs: changes
-    if: needs.changes.outputs.host-suite == 'true' || needs.changes.outputs.two-node == 'true'
+    if: >-
+      needs.changes.outputs.host-suite == 'true'
+      || needs.changes.outputs.two-node == 'true'
+      || needs.changes.outputs.faults == 'true'
     # bootc-image-builder fails its mounts on ubuntu-26.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -362,9 +372,53 @@ jobs:
           path: ${{ runner.temp }}/two-node/logs
           if-no-files-found: ignore
 
+  # Parts side by side: each fits the time of the two-node lane.
+  faults:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [upgrade, lost-node]
+    needs: [changes, vm-disk]
+    if: needs.changes.outputs.faults == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      WORKER_MEM: "3584"
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+      # The manifests of the build to upgrade from are in the history.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - if: needs.vm-disk.outputs.source == 'ghcr'
+        env:
+          TAG: ${{ needs.vm-disk.outputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: tools/ci/disk-oci.sh pull "$TAG" "$RUNNER_TEMP/vm-disk"
+      - if: needs.vm-disk.outputs.source == 'artifact'
+        uses: actions/download-artifact@v8
+        with:
+          name: vm-disk
+          path: ${{ runner.temp }}/vm-disk
+      - env:
+          WORKDIR: ${{ runner.temp }}/faults
+          AWAIT_IMAGE: "1"
+          UPGRADE_FROM: ${{ inputs.upgrade-from }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: tools/ci/faults.sh "${{ matrix.part }}" "$RUNNER_TEMP/vm-disk" "$RUNNER_TEMP/in/r-drbd.tar"
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: faults-logs-${{ matrix.part }}
+          path: ${{ runner.temp }}/faults/logs
+          if-no-files-found: ignore
+
   ci-ok:
     if: always()
-    needs: [changes, lint, advisories, build, envtest, image, vm-disk, host-suite, two-node]
+    needs: [changes, lint, advisories, build, envtest, image, vm-disk, host-suite, two-node, faults]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
