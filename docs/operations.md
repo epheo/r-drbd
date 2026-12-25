@@ -134,8 +134,10 @@ On success, it emits `Evicted`.
 Only one node per Volume moves per pass; a blocked node does not hold back the others listed.
 Local volumes (`replicas: 1`) cannot be evicted; remove the node from `spec.evict`.
 
-If the evicted node is alive, its agent takes DRBD down and keeps the LV as an orphan.
-Remove it by hand once you no longer need it.
+If the evicted node is alive, its agent takes DRBD down and keeps the LV as an old copy, named in `status.oldCopies`.
+Deleting the volume removes it too; to get the space back earlier, remove the LV by hand.
+The delete waits for a node with an old copy: if that node is dead for good, delete its Node object.
+A node that comes back after that keeps the LV, and its agent logs it: remove it by hand.
 Placed on that node again, the volume reuses the LV and syncs in full.
 
 An evicted node whose agent is down keeps its replica entry in the Volume status until the agent returns and tears the old replica down, or its Node object is deleted.

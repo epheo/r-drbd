@@ -6,7 +6,7 @@
 //! for a snapshot LV, when its Snapshot is Deleting. A replicated volume
 //! that drops this node from its assignment without a deletionTimestamp only
 //! takes DRBD down: an assignment entry can vanish by an edit or a bug, so
-//! the LV and its metadata stay as an orphan.
+//! the LV stays, named in status.oldCopies until the Volume is deleted.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -17,8 +17,8 @@ use kube::{Api, Client, ResourceExt};
 use lvm::report::{Lv, Tagged, Vg};
 use model::condition::{self, Condition};
 use model::{
-    AssignedReplica, DeviceState, DeviceStatus, Pool, ReplicaStatus, Role, Snapshot, SnapshotAck,
-    SnapshotPhase, Volume,
+    AssignedReplica, DeviceState, DeviceStatus, OldCopy, Pool, ReplicaStatus, Role, Snapshot,
+    SnapshotAck, SnapshotPhase, Volume,
 };
 use serde_json::json;
 
@@ -81,6 +81,12 @@ pub enum StatusWrite {
     VolumeGone {
         name: String,
     },
+    /// The LVs of the Volume here that are not its replica; without Pools,
+    /// an empty list drops the entry.
+    OldCopies {
+        name: String,
+        copy: OldCopy,
+    },
     Snapshot {
         name: String,
         ack: SnapshotAck,
@@ -105,6 +111,7 @@ impl StatusWrite {
             Self::Pool { name, .. }
             | Self::Volume { name, .. }
             | Self::VolumeGone { name }
+            | Self::OldCopies { name, .. }
             | Self::Snapshot { name, .. }
             | Self::SnapshotGone { name }
             | Self::Event { name, .. } => name,
@@ -165,6 +172,12 @@ impl StatusWrite {
                 "kind": "Volume",
                 "metadata": { "name": name },
                 "status": { "replicas": [] },
+            }),
+            Self::OldCopies { name, copy } => json!({
+                "apiVersion": api_version,
+                "kind": "Volume",
+                "metadata": { "name": name },
+                "status": { "oldCopies": Some(copy).filter(|c| !c.pools.is_empty()).as_slice() },
             }),
             Self::Snapshot { name, ack } => json!({
                 "apiVersion": api_version,
@@ -237,7 +250,11 @@ impl StatusWrite {
         node: &str,
         version: Option<&str>,
     ) -> Result<(), kube::Error> {
-        let params = PatchParams::apply(&model::keys::agent_field_manager(node)).force();
+        let manager = match self {
+            Self::OldCopies { .. } => model::keys::old_copy_field_manager(node),
+            _ => model::keys::agent_field_manager(node),
+        };
+        let params = PatchParams::apply(&manager).force();
         let mut body = self.body();
         if let Some(v) = version {
             body["metadata"]["resourceVersion"] = json!(v);
@@ -249,7 +266,9 @@ impl StatusWrite {
                     .patch_status(name, &params, &patch)
                     .await?;
             }
-            Self::Volume { name, .. } | Self::VolumeGone { name } => {
+            Self::Volume { name, .. }
+            | Self::VolumeGone { name }
+            | Self::OldCopies { name, .. } => {
                 Api::<Volume>::all(client.clone())
                     .patch_status(name, &params, &patch)
                     .await?;
@@ -716,9 +735,11 @@ impl Reconciler {
         self.set_aside_orphan_files(&vols);
         for vol in &vols {
             writes.extend(self.freeze(vol, &snaps).await);
-            if let Some(w) = self.volume(&mut reads, &pools, snapshots, vol).await {
-                writes.push(w);
-            }
+            let write = self.volume(&mut reads, &pools, snapshots, vol).await;
+            // Before the write that drops this node's entry: a delete waits
+            // for one or the other.
+            writes.extend(self.old_copies_write(&mut reads, &pools, vol).await);
+            writes.extend(write);
             self.flush(&mut writes).await;
             // Right after its volume: a frozen volume never waits for the
             // others, and the take window never runs out on their account.

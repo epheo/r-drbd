@@ -220,6 +220,15 @@ pub enum VolumePhase {
 }
 
 impl Volume {
+    /// The Pools of `node` recorded in status.oldCopies.
+    pub fn old_copy_pools(&self, node: &str) -> &[String] {
+        self.status
+            .iter()
+            .flat_map(|s| &s.old_copies)
+            .find(|c| c.node == node)
+            .map_or(&[], |c| c.pools.as_slice())
+    }
+
     /// The snapshot this volume restores from while it has not made its
     /// first data (no initializedAt). Until then every diskful replica
     /// restores from its own copy, and the Snapshot must stay.
@@ -282,8 +291,23 @@ pub struct VolumeStatus {
     /// connect no such pair without spec.resolve.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub split_pairs: Vec<SplitPair>,
+    /// Nodes that keep an LV of this volume from a replica that left them,
+    /// written by their agents. Deleting the volume removes those LVs too,
+    /// and waits for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["node".into()]))]
+    pub old_copies: Vec<OldCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
+}
+
+#[derive(KubeSchema, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OldCopy {
+    #[schemars(length(min = 1, max = 253))]
+    pub node: String,
+    /// Pools of the node with such an LV.
+    pub pools: Vec<String>,
 }
 
 /// Two diskful nodes whose data diverged, names in order.

@@ -308,11 +308,28 @@ async fn delete(memory: &mut Memory, api: &Api<Volume>, v: &Volume, health: &Hea
         .filter(|e| !e.present && e.observed_generation.unwrap_or(0) >= generation)
         .map(|e| e.node.as_str())
         .collect();
-    let pending: Vec<&str> = a
+    let status = v.status.as_ref();
+    // An entry outside the assignment: the agent has not left yet, so it has
+    // not recorded the LV it keeps either.
+    let leaving = status
+        .iter()
+        .flat_map(|s| &s.replicas)
+        .filter(|e| e.allocated_bytes.is_some())
+        .map(|e| e.node.as_str())
+        .filter(|n| !a.replicas.iter().any(|r| r.node == *n));
+    let old = status
+        .iter()
+        .flat_map(|s| &s.old_copies)
+        .map(|c| c.node.as_str());
+    let replicas = a
         .replicas
         .iter()
         .map(|r| r.node.as_str())
-        .filter(|n| !gone.contains(n) && health.exists.contains(*n))
+        .filter(|n| !gone.contains(n));
+    let pending: BTreeSet<&str> = replicas
+        .chain(leaving)
+        .chain(old)
+        .filter(|n| health.exists.contains(*n))
         .collect();
     if pending.is_empty() {
         info!(volume = v.name_any(), "every replica removed; releasing");
@@ -324,7 +341,10 @@ async fn delete(memory: &mut Memory, api: &Api<Volume>, v: &Volume, health: &Hea
     summary.ready = Cond::new(
         FALSE,
         reason::DELETING,
-        format!("waiting for {} to remove the replica", pending.join(", ")),
+        format!(
+            "waiting for {} to remove the replica",
+            pending.into_iter().collect::<Vec<_>>().join(", ")
+        ),
     );
     let wanted = Owned::wanted(v, VolumePhase::Deleting, &summary.conds(), Some(&summary));
     write(memory, api, v, wanted).await;

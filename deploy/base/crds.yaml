@@ -827,6 +827,35 @@
                         "nullable": true,
                         "type": "integer"
                       },
+                      "oldCopies": {
+                        "description": "Nodes that keep an LV of this volume from a replica that left them,\nwritten by their agents. Deleting the volume removes those LVs too,\nand waits for it.",
+                        "items": {
+                          "properties": {
+                            "node": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "pools": {
+                              "description": "Pools of the node with such an LV.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "node",
+                            "pools"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array",
+                        "x-kubernetes-list-map-keys": [
+                          "node"
+                        ],
+                        "x-kubernetes-list-type": "map"
+                      },
                       "phase": {
                         "default": "Pending",
                         "enum": [

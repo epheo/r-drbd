@@ -4,6 +4,7 @@
 //! leaving, resize, teardown, snapshot suspend and resume, split-brain
 //! resolution, status from events2.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,8 +13,8 @@ use drbd_config::Features;
 use kube::ResourceExt;
 use lvm::report::Lv as LvRow;
 use model::{
-    AssignedReplica, Assignment, Pool, ReplicaStatus, Role, Snapshot, SnapshotAck, SnapshotPhase,
-    Volume,
+    AssignedReplica, Assignment, OldCopy, Pool, ReplicaStatus, Role, Snapshot, SnapshotAck,
+    SnapshotPhase, Volume,
 };
 
 use super::{
@@ -361,6 +362,13 @@ fn adjust_blocker(s: &Step<'_>, snapshots: &[Arc<Snapshot>], resolved: bool) -> 
     None
 }
 
+#[derive(Debug, Default)]
+struct OldCopies {
+    found: Vec<(Place, LvRow)>,
+    /// Pools that could not be searched, with why.
+    unread: BTreeMap<String, String>,
+}
+
 impl Reconciler {
     pub(super) fn drbd_available(&self) -> bool {
         self.drbd.features.is_some() && self.drbd.tracker.lock().is_ok_and(|t| t.is_available())
@@ -458,25 +466,14 @@ impl Reconciler {
         if mine.is_none() && vol.metadata.deletion_timestamp.is_none() {
             return self.drbd_depart(reads, pools, &name, &lv, res, prev).await;
         }
-        let found = match mine {
-            Some(m) if m.role == Role::Diskful => match self.place(pools, m.pool.as_deref()) {
-                Ok(p) => reads
-                    .find(&self.lvm, &p.vg, &lv, &p.thin)
-                    .await
-                    .map(|row| row.map(|r| (p, r))),
-                Err(e) => Err(e),
-            },
-            Some(_) => Ok(None),
-            None => Ok(self.find_lv(reads, pools, &lv).await),
-        };
-        let result = match found {
+        let result = match self.lvs_to_remove(reads, pools, vol, mine, &lv).await {
             Ok(found) => {
                 let local = res.is_some()
-                    || found.is_some()
+                    || !found.is_empty()
                     || self.drbd.files.exists(&name)
                     || self.drbd.files.candidate_path(&name).exists();
                 if local {
-                    self.teardown(reads, &name, res, found.as_ref()).await
+                    self.teardown(reads, &name, res, &found).await
                 } else {
                     Ok(())
                 }
@@ -505,6 +502,119 @@ impl Reconciler {
                 (prev.as_ref() != Some(&entry)).then_some(StatusWrite::Volume { name, entry })
             }
         }
+    }
+
+    /// Every LV of a deleted Volume here: the replica's and old copies.
+    /// An unreadable Pool holds the delete only where one was recorded.
+    async fn lvs_to_remove(
+        &self,
+        reads: &mut Reads,
+        pools: &[&Pool],
+        vol: &Volume,
+        mine: Option<&AssignedReplica>,
+        lv: &str,
+    ) -> Result<Vec<(Place, LvRow)>, String> {
+        let mut found = Vec::new();
+        if let Some(m) = mine.filter(|m| m.role == Role::Diskful) {
+            let p = self.place(pools, m.pool.as_deref())?;
+            let row = reads.find(&self.lvm, &p.vg, lv, &p.thin).await?;
+            found.extend(row.map(|r| (p, r)));
+        }
+        let old = self.old_copies(reads, pools, mine, lv).await;
+        if let Some((pool, why)) = vol
+            .old_copy_pools(&self.node)
+            .iter()
+            .find_map(|p| old.unread.get_key_value(p))
+        {
+            return Err(format!("old copy in pool {pool} not removed: {why}"));
+        }
+        found.extend(old.found);
+        Ok(found)
+    }
+
+    /// LVs of that name in this node's Pools, but for the replica's own.
+    async fn old_copies(
+        &self,
+        reads: &mut Reads,
+        pools: &[&Pool],
+        mine: Option<&AssignedReplica>,
+        lv: &str,
+    ) -> OldCopies {
+        let own = mine
+            .filter(|m| m.role == Role::Diskful)
+            .and_then(|m| m.pool.as_deref());
+        let mut old = OldCopies {
+            unread: self
+                .unready_pools
+                .iter()
+                .filter(|(p, _)| Some(p.as_str()) != own)
+                .map(|(p, why)| (p.clone(), why.clone()))
+                .collect(),
+            ..OldCopies::default()
+        };
+        // By VG: two Pools can name the same one, and then the same LV.
+        let mut vgs: Vec<&str> = pools
+            .iter()
+            .filter(|p| Some(p.name_any().as_str()) == own)
+            .map(|p| p.spec.vg.as_str())
+            .collect();
+        for p in pools {
+            let place = Place {
+                pool: p.name_any(),
+                vg: p.spec.vg.clone(),
+                thin: p.spec.thin_pool.clone(),
+            };
+            if vgs.contains(&p.spec.vg.as_str()) {
+                continue;
+            }
+            match reads.find(&self.lvm, &place.vg, lv, &place.thin).await {
+                Ok(Some(row)) => {
+                    vgs.push(&p.spec.vg);
+                    old.found.push((place, row));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    old.unread.insert(place.pool, e);
+                }
+            }
+        }
+        old
+    }
+
+    /// Keeps status.oldCopies true, also for copies someone removed by hand
+    /// and those left before the field existed.
+    pub(super) async fn old_copies_write(
+        &self,
+        reads: &mut Reads,
+        pools: &[&Pool],
+        vol: &Volume,
+    ) -> Option<StatusWrite> {
+        if vol.spec.replicas < 2 {
+            return None;
+        }
+        vol.spec.assignment.as_ref()?;
+        let name = vol.name_any();
+        let lv = lvm::names::volume_lv(&name);
+        let recorded = vol.old_copy_pools(&self.node);
+        let old = self
+            .old_copies(reads, pools, self.my_replica(vol), &lv)
+            .await;
+        let mut now: Vec<String> = old.found.into_iter().map(|(p, _)| p.pool).collect();
+        now.extend(
+            recorded
+                .iter()
+                .filter(|p| old.unread.contains_key(*p))
+                .cloned(),
+        );
+        now.sort();
+        now.dedup();
+        (now != recorded).then(|| StatusWrite::OldCopies {
+            name,
+            copy: OldCopy {
+                node: self.node.clone(),
+                pools: now,
+            },
+        })
     }
 
     /// The resource file of a Volume deleted while this node was away still
@@ -551,7 +661,7 @@ impl Reconciler {
         prev: Option<ReplicaStatus>,
     ) -> Option<StatusWrite> {
         let mut result = self.depart(name, res).await;
-        if let Some((place, _)) = self.find_lv(reads, pools, lv).await {
+        for (place, _) in self.old_copies(reads, pools, None, lv).await.found {
             let key = format!("{}/{lv}", place.vg);
             if self.orphans_logged.insert(key.clone()) {
                 tracing::warn!(
@@ -590,10 +700,10 @@ impl Reconciler {
         name: &str,
     ) -> Result<(), String> {
         let lv = lvm::names::volume_lv(name);
-        if s.peer_has_data()
-            && let Some((place, _)) = self.find_lv(reads, pools, &lv).await
-        {
-            self.mark_stale(reads, &place, &lv).await?;
+        if s.peer_has_data() {
+            for (place, _) in self.old_copies(reads, pools, None, &lv).await.found {
+                self.mark_stale(reads, &place, &lv).await?;
+            }
         }
         Ok(())
     }
@@ -642,26 +752,6 @@ impl Reconciler {
         self.wait_down(name).await
     }
 
-    /// The LV of that name in one of this node's thin pools.
-    async fn find_lv(
-        &self,
-        reads: &mut Reads,
-        pools: &[&Pool],
-        lv: &str,
-    ) -> Option<(Place, LvRow)> {
-        for p in pools {
-            let place = Place {
-                pool: p.name_any(),
-                vg: p.spec.vg.clone(),
-                thin: p.spec.thin_pool.clone(),
-            };
-            if let Ok(Some(row)) = reads.find(&self.lvm, &place.vg, lv, &place.thin).await {
-                return Some((place, row));
-            }
-        }
-        None
-    }
-
     /// Down (resumed first if a snapshot round left it suspended), remove
     /// the LV, remove the files. The LV goes with its metadata: a thin
     /// pool hands out zeroed blocks, so nothing of it reaches a later LV.
@@ -670,14 +760,14 @@ impl Reconciler {
         reads: &mut Reads,
         name: &str,
         res: Option<&Resource>,
-        found: Option<&(Place, LvRow)>,
+        found: &[(Place, LvRow)],
     ) -> Result<(), String> {
         match res {
             Some(r) => self.down(name, r).await?,
             // Not tracked is not proof of down: lvremove follows.
             None => self.confirm_down(name).await?,
         }
-        if let Some((place, row)) = found {
+        for (place, row) in found {
             let removed = self.remove_volume(&place.vg, row).await;
             reads.invalidate(&place.vg);
             removed?;

@@ -70,11 +70,12 @@ Status:
 | `fileSystem` | File system the node plugin created or inherited |
 | `splitPairs[]` | Replica pairs in split brain: `a`, `b`; the `SplitBrain` condition says the same in words |
 | `attachmentErrors[]` | Attached nodes without a diskless replica: `node`, `reason` (NoPort, TooManyPeers, Departing), `message`; an entry goes once the node has a replica or is unpublished |
+| `oldCopies[]` | Nodes that keep an LV of the volume from a replica that left them: `node`, `pools`; deleting the volume removes those LVs too |
 | `observedGeneration` | Spec generation the controller last wrote status for |
 | `replicas[]` | `node`, `present`, `diskState`, `syncPercent`, `peers`, `inUse`, `quorum`, `devicePath`, `allocatedBytes`, `sizeBytes`, `observedGeneration`, `lastError`, `restoredFrom`, `unreachablePeers` |
 | `replicas[].unreachablePeers[]` | Stuck DRBD connections from this node: `node`, `address`, `port`, `since`, `result` (Refused, Filtered, TimedOut, Accepted, Failed), `probedAt`, `error`, `peerRun` (the peer agent run probed) |
 
-Finalizer `r-drbd.io/volume` holds deletion until every replica is removed.
+Finalizer `r-drbd.io/volume` holds deletion until every replica and every old copy is removed, except on nodes whose Node object is deleted.
 
 ## Snapshot
 

@@ -68,6 +68,8 @@ fn per_node_lists_are_maps_keyed_by_node() {
     );
     let attachments = &schema(&crd)["properties"]["spec"]["properties"]["attachments"];
     assert_eq!(attachments["x-kubernetes-list-type"], "set");
+    let old = &status["oldCopies"];
+    assert_eq!(old["x-kubernetes-list-map-keys"], json!(["node"]));
     let errors = &status["attachmentErrors"];
     assert_eq!(errors["x-kubernetes-list-type"], "map");
     assert_eq!(errors["x-kubernetes-list-map-keys"], json!(["node"]));

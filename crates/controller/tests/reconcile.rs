@@ -11,16 +11,10 @@ use model::keys::{FINALIZER_POOL, MINOR_RANGE, PORT_RANGE};
 use model::{Pool, Role, Snapshot, SnapshotPhase, Volume, VolumePhase};
 use serde_json::json;
 use support::{
-    Env, FakeAgent, GIB, create_snapshot, create_volume, get_pool, get_snapshot, get_volume, node,
-    phase_of, pool, ready_reason, setup, snap_phase, snapshot_where, volume_spec, volume_where,
+    Env, FakeAgent, GIB, create_snapshot, create_volume, delete_volume, get_pool, get_snapshot,
+    get_volume, node, phase_of, pool, ready_reason, setup, snap_phase, snapshot_where, volume_spec,
+    volume_where,
 };
-
-async fn delete_volume(client: &Client, name: &str) {
-    Api::<Volume>::all(client.clone())
-        .delete(name, &DeleteParams::default())
-        .await
-        .expect("delete volume");
-}
 
 /// Assigned, then Ready once its only agent reports.
 async fn ready_local(client: &Client, agent: &FakeAgent, name: &str, size: u64) -> Volume {

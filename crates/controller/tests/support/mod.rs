@@ -685,6 +685,13 @@ pub fn volume_spec(size: u64, replicas: u32, tier: &str) -> VolumeSpec {
     }
 }
 
+pub async fn delete_volume(client: &Client, name: &str) {
+    Api::<Volume>::all(client.clone())
+        .delete(name, &DeleteParams::default())
+        .await
+        .expect("delete volume");
+}
+
 pub async fn create_volume(client: &Client, name: &str, spec: VolumeSpec) {
     let api: Api<Volume> = Api::all(client.clone());
     api.create(&PostParams::default(), &Volume::new(name, spec))
@@ -989,6 +996,28 @@ impl FakeAgent {
             )
             .await
             .expect("agent status");
+    }
+
+    /// The Pools here that keep an old copy, under its own field manager.
+    pub async fn old_copy(&self, volume: &str, pools: &[&str]) {
+        let copies: Vec<_> = (!pools.is_empty())
+            .then(|| json!({ "node": self.node, "pools": pools }))
+            .into_iter()
+            .collect();
+        let status = json!({
+            "apiVersion": "r-drbd.io/v1alpha1",
+            "kind": "Volume",
+            "metadata": { "name": volume },
+            "status": { "oldCopies": copies },
+        });
+        Api::<Volume>::all(self.client.clone())
+            .patch_status(
+                volume,
+                &PatchParams::apply(&model::keys::old_copy_field_manager(&self.node)).force(),
+                &Patch::Apply(&status),
+            )
+            .await
+            .expect("old copies");
     }
 
     pub async fn ready(&self, volume: &str) {
