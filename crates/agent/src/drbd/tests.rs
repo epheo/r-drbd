@@ -88,15 +88,21 @@ al-stripe-size-4k 8;
 "#;
 
 #[test]
-fn la_size_from_dump_md() {
-    // The data area ends where the bitmap starts.
-    assert_eq!(la_size(DUMP_MD), Ok(272_539_648));
+fn superblock_fields_from_dump_md() {
+    // The data area ends where the bitmap starts, and the metadata reaches
+    // the end of the LV (md_offset plus 4 KiB).
+    let md = parse_md(DUMP_MD).unwrap();
+    assert_eq!(md.la_bytes, 272_539_648);
+    assert_eq!(md.la_bytes + md.md_bytes, 272_625_664 + 4096);
     let never = DUMP_MD.replace("la-size-sect 532304;", "la-size-sect 0;");
-    assert!(la_size(&never).unwrap_err().contains("never attached"));
-    let cut = DUMP_MD.replace("la-size-sect 532304;\n", "");
-    assert!(la_size(&cut).is_err());
-    assert!(la_size("la-size-sect x;").is_err());
-    assert!(la_size("la-size-sect 36028797018963968;").is_err());
+    assert!(parse_md(&never).unwrap_err().contains("never attached"));
+    for cut in ["la-size-sect 532304;\n", "# md_size_sect 176\n"] {
+        assert!(parse_md(&DUMP_MD.replace(cut, "")).is_err(), "{cut}");
+    }
+    let other = DUMP_MD.replace("la-size-sect 532304;", "la-size-sect-x 532304;");
+    assert!(parse_md(&other).is_err());
+    assert!(parse_md("la-size-sect x;\n# md_size_sect 8").is_err());
+    assert!(parse_md("la-size-sect 36028797018963968;\n# md_size_sect 8").is_err());
     assert_eq!(
         argv::dump_md("/dev/vg/pvc-1+snap-1").join(" "),
         "drbdmeta --force 100000 v09 /dev/vg/pvc-1+snap-1 internal dump-md"

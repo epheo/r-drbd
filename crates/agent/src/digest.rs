@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -13,7 +14,6 @@ use model::snapshot::DIGEST_CHUNK;
 use ring::digest::{Context, SHA256, digest};
 
 use crate::Exec;
-use crate::drbd::{self, argv};
 use crate::exec::{DEFAULT_TIMEOUT, run_ok};
 use crate::storage::Lvm;
 use crate::watch::Trigger;
@@ -28,6 +28,7 @@ const RETRY: Duration = Duration::from_secs(600);
 pub struct Digest {
     /// Lowercase hex.
     pub hex: String,
+    /// Where the data ends; zeroes follow.
     pub bytes: u64,
 }
 
@@ -81,8 +82,26 @@ fn hex(b: &[u8]) -> String {
         })
 }
 
-/// [`root`] of a block device read with O_DIRECT, so the page cache
-/// neither serves stale pages nor fills with the image.
+/// Whether [from, end of `f`) holds only zeroes; `from` need not be aligned.
+pub fn zeroes_from(f: &impl FileExt, from: u64, end: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut at = from - from % ALIGN as u64;
+    let mut skip = usize::try_from(from - at).unwrap_or(0);
+    while at < end {
+        let len = usize::try_from(end - at).map_or(buf.len(), |l| l.min(buf.len()));
+        fill(f, &mut buf[..len], at)?;
+        if buf[skip..len].iter().any(|b| *b != 0) {
+            return Ok(false);
+        }
+        skip = 0;
+        at += len as u64;
+    }
+    Ok(true)
+}
+
+/// [`root`] of a block device over its data, which ends at `bytes`; an
+/// error unless only zeroes follow, since a disk cut from it relies on them.
+/// O_DIRECT: the page cache neither serves stale pages nor fills with the
+/// image.
 fn hash_device(dev: &str, bytes: u64) -> Result<String, String> {
     let f = File::options()
         .read(true)
@@ -91,17 +110,25 @@ fn hash_device(dev: &str, bytes: u64) -> Result<String, String> {
         .map_err(|e| format!("open {dev}: {e}"))?;
     let mut mem = vec![0u8; DIGEST_CHUNK + ALIGN];
     let off = mem.as_ptr().align_offset(ALIGN);
-    root(&f, bytes, &mut mem[off..off + DIGEST_CHUNK]).map_err(|e| format!("read {dev}: {e}"))
+    let buf = &mut mem[off..off + DIGEST_CHUNK];
+    let read = |e| format!("read {dev}: {e}");
+    let end = (&f).seek(SeekFrom::End(0)).map_err(read)?;
+    if !zeroes_from(&f, bytes, end, buf).map_err(read)? {
+        return Err(format!(
+            "{dev} is tagged clean from byte {bytes} but holds data past it"
+        ));
+    }
+    root(&f, bytes, buf).map_err(read)
 }
 
 /// Hashes one snapshot LV.
 #[async_trait::async_trait]
 pub trait Hasher: std::fmt::Debug + Send + Sync {
-    async fn digest(&self, vg: &str, lv: &str) -> Result<Digest, String>;
+    /// `bytes`: where the data of the clean LV ends.
+    async fn digest(&self, vg: &str, lv: &str, bytes: u64) -> Result<Digest, String>;
 }
 
-/// The snapshot LV on this host: activated for the read only, its range
-/// from its own superblock.
+/// The snapshot LV on this host: activated for the read only.
 pub struct LvHasher {
     lvm: Lvm,
     exec: Arc<dyn Exec>,
@@ -123,11 +150,7 @@ impl LvHasher {
         }
     }
 
-    async fn read(&self, dev: String) -> Result<Digest, String> {
-        let out = run_ok(self.exec.as_ref(), &argv::dump_md(&dev), DEFAULT_TIMEOUT)
-            .await
-            .map_err(|e| e.to_string())?;
-        let bytes = drbd::la_size(&out.stdout)?;
+    async fn read(&self, dev: String, bytes: u64) -> Result<Digest, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (exec, handle) = (self.exec.clone(), tokio::runtime::Handle::current());
         // A thread of its own: the IO priority is per thread, and a pooled
@@ -148,9 +171,9 @@ impl LvHasher {
 
 #[async_trait::async_trait]
 impl Hasher for LvHasher {
-    async fn digest(&self, vg: &str, lv: &str) -> Result<Digest, String> {
+    async fn digest(&self, vg: &str, lv: &str, bytes: u64) -> Result<Digest, String> {
         let r = match self.lvm.activate_snapshot(vg, lv).await {
-            Ok(()) => self.read(format!("/dev/{vg}/{lv}")).await,
+            Ok(()) => self.read(format!("/dev/{vg}/{lv}"), bytes).await,
             Err(e) => Err(e.to_string()),
         };
         if let Err(e) = self.lvm.deactivate(vg, lv).await {
@@ -187,6 +210,8 @@ pub struct Job {
     pub snapshot: String,
     pub vg: String,
     pub lv: String,
+    /// Where the data ends, from the clean tag.
+    pub bytes: u64,
     /// A restore waits for this digest.
     pub first: bool,
 }
@@ -220,6 +245,10 @@ impl Digests {
             wake,
             state: Arc::default(),
         }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.hasher.is_some()
     }
 
     /// The digest of a finished job.
@@ -261,7 +290,7 @@ impl Digests {
                 lv = job.lv,
                 "hashing the snapshot LV"
             );
-            let result = hasher.digest(&job.vg, &job.lv).await;
+            let result = hasher.digest(&job.vg, &job.lv, job.bytes).await;
             match &result {
                 Ok(d) => tracing::info!(
                     snapshot = job.snapshot,

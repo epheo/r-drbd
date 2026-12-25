@@ -93,6 +93,22 @@ fn a_short_device_is_an_error() {
     assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
+#[test]
+fn only_zeroes_may_follow_the_data() {
+    let end = (C + 2 * ALIGN) as u64;
+    let from = 1000;
+    let mut data = vec![0u8; C + 2 * ALIGN];
+    data[..1000].fill(7);
+    let mut buf = vec![0u8; C];
+    let mut clean = |d: &[u8]| zeroes_from(&file_with(d), from, end, &mut buf).unwrap();
+    assert!(clean(&data));
+    for at in [1000, C - 1, C, C + 2 * ALIGN - 1] {
+        let mut dirty = data.clone();
+        dirty[at] = 1;
+        assert!(!clean(&dirty), "{at}");
+    }
+}
+
 #[derive(Debug)]
 struct Fake {
     calls: Mutex<Vec<String>>,
@@ -101,14 +117,14 @@ struct Fake {
 
 #[async_trait::async_trait]
 impl Hasher for Fake {
-    async fn digest(&self, _vg: &str, lv: &str) -> Result<Digest, String> {
+    async fn digest(&self, _vg: &str, lv: &str, bytes: u64) -> Result<Digest, String> {
         self.calls.lock().unwrap().push(lv.to_owned());
         if self.fail {
             return Err("no".into());
         }
         Ok(Digest {
             hex: format!("h-{lv}"),
-            bytes: 1,
+            bytes,
         })
     }
 }
@@ -119,6 +135,7 @@ fn job(uid: &str, first: bool) -> Job {
         snapshot: format!("s-{uid}"),
         vg: "vg".into(),
         lv: format!("lv-{uid}"),
+        bytes: 1,
         first,
     }
 }

@@ -314,21 +314,47 @@ pub fn slot_holders(stdout: &str) -> Result<Vec<u8>, String> {
 /// the range the controller assigns.
 pub const UNUSED_MINOR: u32 = *model::keys::MINOR_RANGE.end() + 1;
 
-/// The DRBD device size in bytes from dump-md output: the size the
-/// device had when this metadata was last written.
-pub fn la_size(dump_md: &str) -> Result<u64, String> {
-    let sectors = dump_md
+/// The superblock fields of dump-md output, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Md {
+    /// The DRBD device size when this metadata was last written: where the
+    /// data ends.
+    pub la_bytes: u64,
+    pub md_bytes: u64,
+}
+
+/// One `key value;` line of dump-md output, in bytes; `key` may be one of
+/// its comment lines.
+fn md_sectors(dump: &str, key: &str) -> Result<u64, String> {
+    let sectors = dump
         .lines()
-        .find_map(|l| l.trim().strip_prefix("la-size-sect "))
-        .and_then(|v| v.trim().strip_suffix(';'))
-        .ok_or("no la-size-sect in the superblock dump")?
-        .trim()
+        .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(' '))
+        .map(|v| v.trim().trim_end_matches(';').trim())
+        .ok_or_else(|| format!("no {key} in the superblock dump"))?
         .parse::<u64>()
-        .map_err(|e| format!("la-size-sect: {e}"))?;
+        .map_err(|e| format!("{key}: {e}"))?;
     match sectors.checked_mul(512) {
-        Some(0) => Err("la-size-sect is 0: the metadata was never attached".to_owned()),
+        Some(0) => Err(format!("{key} is 0")),
         Some(b) => Ok(b),
-        None => Err(format!("la-size-sect {sectors} out of range")),
+        None => Err(format!("{key} {sectors} out of range")),
+    }
+}
+
+pub fn parse_md(dump: &str) -> Result<Md, String> {
+    let la_bytes = md_sectors(dump, "la-size-sect")
+        .map_err(|e| format!("{e}: the metadata was never attached"))?;
+    let md_bytes = md_sectors(dump, "# md_size_sect")?;
+    Ok(Md { la_bytes, md_bytes })
+}
+
+/// dump-md reads the whole bitmap: measured up to 4 s per TiB of LV, so
+/// 15 s per TiB leaves room for slower disks.
+pub fn dump_md_mode(lv_bytes: u64) -> ExecMode {
+    let tib = lv_bytes.div_ceil(1 << 40);
+    ExecMode::Timeout {
+        wait: Duration::from_secs(60 + 15 * tib),
+        term: Duration::from_secs(10),
+        kill: Duration::from_secs(5),
     }
 }
 

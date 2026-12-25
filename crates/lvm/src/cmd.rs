@@ -256,6 +256,22 @@ pub fn deactivate(vg: &str, lv: &str) -> Vec<String> {
     lvm("lvchange", &["--activate", "n"], format!("{vg}/{lv}"))
 }
 
+/// Selects only an LV of the other permission: lvchange fails on one that
+/// has it already. Never by "writeable": an inactive LV reports read-only
+/// or, when it is writable, "unknown".
+pub fn set_writable(vg: &str, lv: &str, writable: bool) -> Vec<String> {
+    let (p, other) = if writable {
+        ("rw", r#"lv_permissions="read-only""#)
+    } else {
+        ("r", r#"lv_permissions!="read-only""#)
+    };
+    lvm(
+        "lvchange",
+        &["--permission", p, "--select", other],
+        format!("{vg}/{lv}"),
+    )
+}
+
 /// One lvchange for both lists, so a swap never leaves neither tag.
 pub fn change_tags(vg: &str, lv: &str, add: &[&str], del: &[&str]) -> Vec<String> {
     let mut opts = Vec::new();

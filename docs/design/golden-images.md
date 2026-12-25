@@ -9,7 +9,7 @@ r-drbd as the storage plane of a KubeVirt hypervisor: VM disks created from gold
 - A golden image is a VolumeSnapshot of a replicated volume, held in full by its 2 or 3 holder nodes.
 - Any other node can take a full local copy of an image when it needs one: a warm copy. It is a cache, bounded by a budget, evicted when idle.
 - Every VM disk replica is a thin snapshot of a local copy of its image, holder or warm. Creating a disk copies nothing; DRBD skips the first sync.
-- A disk larger than its image starts at the full size: the copy's old metadata area is zeroed before DRBD metadata is created, so every replica is image plus zeros, and no grow or resync ever runs.
+- A disk larger than its image starts at the full size: each image copy is cleaned of its old DRBD metadata once, after the snapshot, so every replica cut from it is image plus zeros, and no grow or resync ever runs.
 - A replica added later (a repair, an eviction) is cut from a local image copy too and joins with a checksum resync, so only the disk's own blocks cross the network and the disk stays thin.
 - An image outlives its VolumeSnapshot while any disk references it.
 - Locality at birth comes from WaitForFirstConsumer: the first replica is born on the VM's node. Locality after a migration comes from the VM manager: it sets a node preference from the replica nodes r-drbd publishes.
@@ -39,7 +39,8 @@ Not in this design (section 13): backing chains or qcow2, asynchronous replicati
 | Step | What | State |
 |---|---|---|
 | Preconditions | The snapshot LV location, sizes and copy digests in the acks; a synced resize for every grow. | done |
-| Status recovery | Snapshot LV tags and the recovery of a lost Snapshot status from them (6.7). | planned |
+| Status recovery | Snapshot LV tags and the recovery of a lost Snapshot status from them (6.7). | done |
+| Clean image copies | Each holder zeroes the old DRBD metadata of its copy once (6.9). | done |
 | Restore at full size | Section 7 and the pages it changes; its own change after the preconditions, independent of the rest. | planned |
 | Capacity | Image-based replicas charged at full size (10.2). | planned |
 | Measurements | Section 14, read latency first. | planned |
@@ -54,19 +55,20 @@ Not in this design (section 13): backing chains or qcow2, asynchronous replicati
 
 ## 4. Concepts
 
-- Image: a Snapshot (the r-drbd kind behind a VolumeSnapshot) used as the source of disks; immutable for its life; never written.
+- Image: a Snapshot (the r-drbd kind behind a VolumeSnapshot) used as the source of disks; its data is immutable for its life. Each copy is written once, past its data, when it is cleaned (6.9).
 - Holder: a node whose successful Taking ack, or found `Discovering` ack, carries `takenPool` for the image; its snapshot LV, tagged with the Snapshot uid, is the holder copy. Under live buffered writes holder copies can differ; they count as identical only when their digests match (6.8).
 - Warm copy: a full copy of an image in a Pool of a non-holder node, made by a warm Volume; tagged `r-drbd.warm.<snapshot uid>`.
 - Warm Volume: an internal Volume with `spec.purpose: WarmCopy` that makes one warm copy and is then deleted, leaving the copy behind.
 - Local image copy: a holder copy or a warm copy in the Pool where a replica is placed.
-- Copy replica: a disk replica cut as a thin snapshot of a local image copy, carrying the from tag and the proof below.
+- Clean copy: an image copy whose dead tail is zeroed, tagged `r-drbd.clean.<la_size>`; the only kind a proven replica is cut from.
+- Copy replica: a disk replica cut as a thin snapshot of a local image copy, carrying the from tag.
 - Fallback replica: a disk replica that starts empty (no copy, budget refused, failed warm) and syncs in full; marked positively, never inferred.
 - Seed: a replica joining an initialized disk, cut from a local image copy; it proves nothing and always syncs in full, with checksums.
 - Initial node: the replica that performs the first data step.
 - S: the image's net size (the source volume's size at the take).
 - L0: the size of the local image copy's LV on a node (a holder copy has the holder's extent rounding; a warm copy is exactly the holder's `lvBytes`).
-- la_size: the source volume's DRBD device size, read from the copy's own superblock before any change.
-- Dead tail: the range [la_size, L0) of a copy replica before create-md: the source's old DRBD metadata, never data.
+- la_size: the source volume's DRBD device size, read from the copy's own superblock before its cleaning.
+- Dead tail: the range [la_size, L0) of an image copy: the source's old DRBD metadata, never data.
 - L_img: the size floor of a replica's LV: the copy's L0 for a copy replica, the smallest holder `lvBytes` for a fallback, the preferred holder's `lvBytes` for both nodes of a warm Volume.
 - G: a replica's gross LV size: the larger of the gross size for the requested size and L_img, rounded to its node's extent; never below the image.
 - No-sync start: the first data made with `drbdadm new-current-uuid --clear-bitmap`, valid only when the image's copies are proven identical and every assigned diskful peer is connected and a proven copy.
@@ -76,14 +78,14 @@ Not in this design (section 13): backing chains or qcow2, asynchronous replicati
 ## 5. Invariants
 
 - X1 A no-sync start trusts only an image whose holder copies are proven identical by content: every holder's digest over [0, la_size) matches (`status.copiesIdentical`). Any other image starts from one copy, and every other copy joins with a checksum resync. A synced resize for every grow is in place before any no-sync start ships.
-- X2 r-drbd writes an LV's data only through: lvcreate of a thin snapshot, write-zeroes of a dead tail, create-md, and DRBD itself. lvextend and tag changes alter no data. An image copy, holder or warm, is never written after its tag says so.
+- X2 r-drbd writes an LV's data only through: lvcreate of a thin snapshot, write-zeroes of an image copy's dead tail, create-md, and DRBD itself. lvextend and tag changes alter no data. An image copy is written only by its cleaning, only past la_size, and never once it is tagged clean; a disk's LV is never zeroed.
 - X3 The no-sync start runs only when every assigned diskful peer is connected and proven on a live read, so no replica can be declared in sync without its proof, and none can connect after the decision.
 - X4 Every count that keeps an image alive is read from Volume specs, never from status or memory.
 - X5 r-drbd never writes an object it does not own: no PV annotations, no VM specs. It reports in its own status, and labels its own nodes only when a setting says so.
 - X6 Every fallback from a fast path to a slow one (a full sync, a synced resize, a refused warm copy) emits an Event naming the values that failed.
 - X7 A Snapshot is bound to its source Volume by uid, a Volume to its image by uid; names never bind.
 - X8 Every wait has a bound and ends in a condition or an Event, never a silent hang.
-- X9 Every status field derived from LV tags (`copyOf`, `zeroedFrom`, `seededFrom`, `fallback`) is derived on every pass, never remembered; of these only `copyOf` and `zeroedFrom` prove anything.
+- X9 Every status field derived from LV tags (`copyOf`, `seededFrom`, `fallback`) is derived on every pass, never remembered; of these only `copyOf` proves anything.
 - X10 Every proving LV tag carries the Volume uid, so an LV left by a deleted Volume of the same name never passes for a new one's.
 - X11 Every snapshot LV carries its Snapshot's uid in a tag from its lvcreate. Only an LV with that tag is adopted, rediscovered or counted as a holder copy; an LV tagged with another uid is never adopted or removed.
 - X12 A lost Snapshot status is rebuilt from the snapshot LVs, never by a new round: new data never appears under a VolumeSnapshot the user may have seen ready.
@@ -127,7 +129,7 @@ Not in this design (section 13): backing chains or qcow2, asynchronous replicati
 
 ### 6.5 Orphan report
 
-- Each agent reports, once per LV, an LV in its Pools whose from, seed, zeroing or zeroed tag names a Volume uid that no Volume has: Event `ImageOrphanLv` on the Pool, naming the LV and the tag.
+- Each agent reports, once per LV, an LV in its Pools whose from or seed tag names a Volume uid that no Volume has: Event `ImageOrphanLv` on the Pool, naming the LV and the tag.
 - Warm-tagged LVs are skipped: they belong to their Pool and are evicted by tag.
 - The same report covers a snapshot LV whose snap tag names a uid that no Snapshot has, for example after objects were restored from a backup with new uids.
 - And an untagged snapshot LV that no Snapshot's ack names.
@@ -226,10 +228,33 @@ Backups:
 ### 6.8 Proving holder copies identical
 
 - Why: a page rewritten while it is being written out reaches the local disk and the peer in two versions; the writer's next writeback heals it. A writer that dies first (a killed VM, an O_DIRECT buffer changed in flight) leaves the split for good, and no property of the writer or of the round rules it out. Only content does.
-- After the round ends Ready, each holder reads its snapshot LV over [0, la_size), la_size from that LV's own superblock read as in 7.2 step 2, and acks `digest` (a sha256 root over 4 MiB chunks) and `digestBytes`. Background, idle IO priority, one snapshot at a time per node; unmapped thin ranges read as zeros without disk IO, and a chunk that reads all zeros counts as the known hash of a zero chunk, so the cost follows the allocated bytes, not the virtual size.
+- After the round ends Ready, each holder cleans its snapshot LV (6.9), then reads it over [0, la_size), checks that only zeroes follow, and acks `digest` (a sha256 root over 4 MiB chunks) and `digestBytes`. Background, idle IO priority, one snapshot at a time per node; unmapped thin ranges read as zeros without disk IO, and a chunk that reads all zeros counts as the known hash of a zero chunk, so the cost follows the allocated bytes, not the virtual size.
 - Once every holder acked, the controller writes `status.copiesIdentical` once: true when all pairs match; false otherwise, with `ImageCopiesDiffer` naming the holders. Absent while pending.
 - While the digests are pending, a restore waits for them up to 2 minutes, and the holders hash that snapshot first. False, or still pending after the bound: the restore takes the sync-source path with checksums (7.5), correct and thin, not instant. Golden images, imported and detached before their snapshot, are expected to match and become instant once the digests are in.
 - Warm copies need no digest: a completed DRBD full sync from the preferred holder makes the copy identical to it.
+- So matching digests prove whole copies: the same data up to the same la_size, and zeroes after it.
+
+### 6.9 Cleaning an image copy
+
+- Why: the dead tail differs between nodes. In a larger disk cut from the copy it would become data, and only a sync could make the replicas equal again.
+- Done once per copy, after the round and before its digest, or at once when a restore needs it. One at a time per node, beside the digests: a restore waits for a cleaning, and a hash can take minutes.
+- Never during the round: IO is frozen then.
+
+1. Read the superblock with `drbdmeta --force <minor> v09 <lv> internal dump-md`, read-only; parse la_size and the metadata size.
+   - `--force`: drbdmeta calls even a cleanly downed device unclean, and a snapshot of a live device carries an unclean activity log; never apply-al, never create-md here.
+   - Measured: it writes nothing (LV checksum, thin mappings and pool chunks unchanged).
+   - The minor is a fixed one outside the range the controller assigns; for this read it need not be free.
+   - The size formula of drbd-config gives DRBD's la_size exactly for holders of one LV size (61 of 61 image and extent sizes measured, 6 peer slots).
+   - Refused unless S is at most la_size, and la_size plus the metadata size is at most L0.
+2. Tag `r-drbd.cleaning.<la_size>` before any write: the zeroing destroys the superblock a second run would need.
+3. Make the LV writable, write zeroes over [la_size, L0) with a zero-range fallocate (keep size), which behaves as BLKZEROOUT without unsafe code. Never a discard: on dm-thin a discard of part of a chunk keeps the old bytes (measured: 40960 old bytes left).
+4. fdatasync the LV device: dm-thin commits new mappings only on a flush, and an LVM tag commit does not flush the pool.
+5. Make it inactive and read-only again, then one lvchange: add `r-drbd.clean.<la_size>`, drop the cleaning tag.
+
+- A crash anywhere repeats the run: before the cleaning tag the superblock is intact; after it, the tag's value counts. Repeating the write is harmless, since an image copy never holds live metadata.
+- The source volume is untouched: the write lands on the copy's own thin mappings.
+- A copy that cannot be cleaned stays unclean and acks no digest: a restore uses it on the initial node only, as the sync source. Retried every minute.
+- A warm copy is cleaned the same way before it is tagged warm.
 
 ## 7. A disk from an image
 
@@ -245,61 +270,35 @@ Governs every replicated restore: plain restores, VM disks and the warm Volume's
 
 ### 7.2 Preparing a copy replica (agent)
 
-Runs when the Volume is restoring and the replica's LV is missing in its Pool; it resumes on later passes from the LV's tags and size alone.
+Runs when the Volume is restoring and the replica's LV is missing in its Pool.
 
-1. lvcreate a thin snapshot of the local image copy, with `r-drbd.new`, `r-drbd.from.<volume uid>.<snapshot uid>` and `r-drbd.seed.<volume uid>.<snapshot uid>` in the same command. Its size is L0.
-2. Unless a zeroing or zeroed tag exists: read the superblock at L0 with `drbdmeta --force <minor> v09 <lv> internal dump-md`, read-only; parse la_size and the metadata size.
-   - `--force` on every dump: drbdmeta calls even a cleanly downed device unclean, and a snapshot of a live device carries an unclean activity log; never apply-al, never create-md here.
-   - Measured: it writes nothing (LV checksum, thin mappings and pool chunks unchanged).
-   - The minor is a fixed one outside the range the controller assigns; for this read it need not be free.
-   - One drbdmeta at a time on that minor, shared by this read and the digest (6.8); a retry on its lock-held exit (20), bounded by the pass or by the digest's next attempt: a TiB bitmap holds the lock for seconds.
-   - The size formula of drbd-config gives DRBD's la_size exactly for holders of one LV size (61 of 61 image and extent sizes measured, 6 peer slots).
-   - Holders one extent apart share the smaller size, so a comparison tells nothing and no Event is emitted.
-   - Checks, the first that fails makes the replica a fallback with `ProofFailed`, or stops the restore on the initial node:
-     - C1 dump-md succeeded and the LV is still L0;
-     - C2 S is at most la_size;
-     - C3 la_size plus the metadata size is at most L0;
-     - C4 L0 is at most G (true by construction; kept as an assertion).
-3. Tag `r-drbd.zeroing.<volume uid>.<la_size>`: la_size is pinned before anything changes and never re-read, because the lvextend moves the device end and the zeroing destroys the superblock.
-4. lvextend to G when the LV is smaller.
-5. Write zeroes over [la_size, L0) of the LV device with a zero-range fallocate (keep size), which behaves as BLKZEROOUT without unsafe code. Never below la_size; never at or past L0; [L0, G) has no thin mappings and reads zero unwritten. Never a discard: on dm-thin a discard of part of a chunk keeps the old bytes (measured: 40960 old bytes left). Measured: the pool grows only by the chunks that meet the tail; the image copy and its origin stay unchanged.
-6. fdatasync the LV device: dm-thin commits new mappings only on a flush, and an LVM tag commit does not flush the pool.
-7. One lvchange: add `r-drbd.zeroed.<volume uid>.<la_size>`, drop the zeroing tag.
-8. create-md at G and the metadata tag, after the resource file is written.
+1. Wait for the local image copy to be clean (6.9). One that cannot be cleaned makes a peer a fallback with `CopyNotUsable`; the initial node uses it unproven.
+2. lvcreate a thin snapshot of it, with `r-drbd.new`, `r-drbd.from.<volume uid>.<snapshot uid>`, `r-drbd.seed.<volume uid>.<snapshot uid>` and the copy's `r-drbd.clean.<la_size>` in the same command. Its size is L0.
+3. lvextend to G when the LV is smaller. [L0, G) has no thin mappings and reads zero unwritten.
+4. create-md at G and the metadata tag, after the resource file is written.
 
-Resume table, from tags and size only:
-
-| On the LV | Next |
-|---|---|
-| from tag, no zeroing or zeroed tag, size L0 | step 2 |
-| zeroing tag, size L0 | step 4 |
-| zeroing tag, size G | steps 5 to 7 |
-| zeroed tag, no metadata tag | step 8 |
-| metadata tag | done |
-| from tag, no zeroing or zeroed tag, another size | fallback, `ProofFailed` |
-
-Guards: only an LV with no metadata tag and no attached DRBD disk is ever zeroed; the image copy is never written; the zeroing lands on the replica's own thin mappings.
+An LV that carries `r-drbd.new` and is smaller than G was cut short between steps 2 and 3, or before a larger size was asked for. It never held data: it is removed and cut again. There is no other state to resume from.
 
 ### 7.3 The proof of a copy replica
 
-A replica's entry reports `copyOf` (the Snapshot uid) and `zeroedFrom` (la_size, from the zeroed tag only, never the intent tag) while all hold: the from tag, the zeroed tag, the LV at G. The no-sync start requires the image's `copiesIdentical` to be true and, on a live read, every assigned diskful peer connected and proven with the same `zeroedFrom` as the initial node. Equal `zeroedFrom` is the property the start needs: the same image end and the same zero start everywhere; it also catches a holder snapshotted mid-resize.
+A replica's entry reports `copyOf` (the Snapshot uid) while its LV carries the from tag and the clean tag. The clean tag is there only when the LV was cut from a clean copy, so the replica is that copy plus zeroes, whatever its size. The no-sync start requires the image's `copiesIdentical` to be true and, on a live read, every assigned diskful peer connected and proven. `copiesIdentical` covers la_size and the zeroes after it (6.8), so nothing else has to be compared; it also catches a holder snapshotted mid-resize.
 
 A parser test on captured real dump-md output pins the fields: a value parsed wrong but inside the accepted range passes the checks, and only that test catches it.
 
 ### 7.4 Fallback replicas
 
-- A peer becomes a fallback when its Pool has no local copy and no warm copy in progress (`NoLocalCopy`, `CopyNotUsable`), the lvcreate failed (`RestoreFailed`), a check failed (`ProofFailed`), or the Snapshot is gone or of another uid (`SnapshotNotFound`). After a restart the reason reads `Unknown`. The entry carries `fallback: <reason>`, derived every pass from the tags: an LV in its Pool with no from tag for this Volume and Snapshot. A missing field means unknown, never fallback.
-- None of these makes the initial node a fallback: its restore does not start, and the error names the cause.
-- Its LV: a new empty thin LV at G with `r-drbd.new`; a warm Volume's target at exactly `lvBytes`; after a failed check, every tag of this design except `r-drbd.new` is dropped and the LV extended to G; the full sync overwrites the content.
+- A peer becomes a fallback when its Pool has no local copy and no warm copy in progress (`NoLocalCopy`, `CopyNotUsable`), the lvcreate failed (`RestoreFailed`), or the Snapshot is gone or of another uid (`SnapshotNotFound`). After a restart the reason reads `Unknown`. The entry carries `fallback: <reason>`, derived every pass from the tags: an LV in its Pool with no from tag for this Volume and Snapshot. A missing field means unknown, never fallback.
+- None of these makes the initial node a fallback: its restore does not start, and the error names the cause. Only a copy that cannot be cleaned still serves there, as the sync source.
+- Its LV: a new empty thin LV at G with `r-drbd.new`; a warm Volume's target at exactly `lvBytes`.
 - The marked entry is written before any other step of the replica: it lets the initial node end its wait at once on a connected fallback, while an unmarked connected peer is waited for as a possibly lagging entry (7.5).
 - A fallback comes up like any replica: resource file, create-md at G, up; DRBD syncs it in full from an UpToDate peer, zero chunks as discards. It is never declared in sync: the no-sync start requires every assigned diskful peer connected and proven, so a fallback forces the sync source (7.5). One `RestoreFullSync` Event names the replica and its reason.
 
 ### 7.5 First data (initial node)
 
 - The initial node is a copy replica, never a fallback; the controller picks it among replicas whose Pool can give a copy: a holder copy, then a warm copy, then a Pool being warmed; ties by placement order.
-- Peer classes, for each assigned diskful peer: proven (connected, Inconsistent, its entry present with its device path, `copyOf` and the initial node's `zeroedFrom`; the device path guards against a report from before a lost LV); warming (no LV yet, a warm Volume exists for its Pool); connected fallback (connected with a disk, its entry marked); connected unproven (connected with a disk, not proven, not marked: possibly an entry that lags the connect); absent (not connected).
+- Peer classes, for each assigned diskful peer: proven (connected, Inconsistent, its entry present with its device path and `copyOf`; the device path guards against a report from before a lost LV); warming (no LV yet, a warm Volume exists for its Pool); connected fallback (connected with a disk, its entry marked); connected unproven (connected with a disk, not proven, not marked: possibly an entry that lags the connect); absent (not connected).
 - Once its own proof holds, the initial node's bounds all start at that pass and run side by side: 60 s for each assigned peer to connect and prove, the warm Volume's bound for a warming peer, 2 minutes for pending digests. It decides at once, as the sync source, on `copiesIdentical` false or a connected fallback. Otherwise it decides when every assigned peer is connected and proven or past its bound, and `copiesIdentical` is true or past its bound: the wait is the longest bound still open, never their sum. An unmarked connected peer not yet proven is waited for within its bound, since a status entry can lag the connect.
-- Then it reads the Volume live; a failed live read waits. If `copiesIdentical` is true and every assigned diskful peer is connected and proven with its `zeroedFrom`, it runs `new-current-uuid --clear-bitmap`: no sync. Otherwise it runs `new-current-uuid --force-resync`: every connected peer syncs; copy replicas carry the seed tag, so their connections run with checksums and only differing blocks move, keeping the thin share; a peer that connects later joins the same way. `RestoreFullSync` names the peers and the cause.
+- Then it reads the Volume live; a failed live read waits. If `copiesIdentical` is true and every assigned diskful peer is connected and proven, it runs `new-current-uuid --clear-bitmap`: no sync. Otherwise it runs `new-current-uuid --force-resync`: every connected peer syncs; copy replicas carry the seed tag, so their connections run with checksums and only differing blocks move, keeping the thin share; a peer that connects later joins the same way. `RestoreFullSync` names the peers and the cause.
 - Because the no-sync start needs every assigned diskful peer connected and proven, no replica can connect after the decision and be declared in sync.
 - DRBD gates neither start on quorum (measured): these checks and the live read are the only guard.
 - Proven peers lose nothing to a forced start but a checksum read pass, run alongside any other sync; the claim waits for the slowest (decision 12).
@@ -309,13 +308,12 @@ A parser test on captured real dump-md output pins the fields: a value parsed wr
 
 - A restore never grows before its first data. Every DRBD resize of an in-use volume syncs: the old metadata area turns into data and syncs; `--assume-clean` is never passed.
 - A size raised before the first data: the LVs keep their G; the synced resize runs after.
-- An LV grows only before its metadata exists (the preparation's lvextend, or a new LV) or under an attached disk, where DRBD moves its metadata online.
+- An LV grows only in the pass that created it, before its metadata exists, or under an attached disk, where DRBD moves its metadata online.
 
 ### 7.7 Crashes and lost state
 
-- After each preparation step the next pass continues from the tags: a crash before the zeroing tag re-reads an intact superblock; after it, the tag's value drives the repeat; a power loss between the zeroing and the flush loses zeroes, and the missing zeroed tag repeats them.
-- Once the zeroed tag exists no zero write ever repeats: a crash after create-md and before the metadata tag reruns create-md only. When G equals L0 the new metadata sits inside [la_size, L0), and a repeated zero write would destroy it.
-- Status lost: `copyOf`, `zeroedFrom`, `fallback` come back from the tags; preparation never touches an LV with a metadata tag; first data still refuses while any replica holds data.
+- A crash during the preparation leaves an LV with `r-drbd.new`: at G it gets create-md again; smaller, it is cut again (7.2).
+- Status lost: `copyOf` and `fallback` come back from the tags; preparation never touches an LV with a metadata tag; first data still refuses while any replica holds data.
 - Image copy lost after the lvcreate: the replica keeps its blocks (dm-thin refcounts); before: `NoLocalCopy`, or a new warm copy.
 - A peer down before the first data, seen Inconsistent first: the initial node waits 60 s, then starts as the sync source with the connected peers; the peer joins later with a full sync, with checksums when it is a copy.
 - A diskful peer never up, measured with two diskful replicas and a tiebreaker:
@@ -357,9 +355,9 @@ A replicated restore from the snapshot of a single-replica volume is refused wit
 ### 8.3 Down and keep
 
 - The controller deletes the warm Volume when the target's entry is UpToDate and connected, or when the Volume failed or made no sync progress for 10 minutes (`ImageWarmFailed`).
-- The target, if UpToDate, connected to the holder, and with a device size at least the holder entry's `zeroedFrom` (so a short copy is never tagged): add `r-drbd.warm.<snapshot uid>` and `r-drbd.idle.<now>`; `drbdadm down`; drop the metadata, from, new, seed, zeroing and zeroed tags; `ImageWarmed`. Otherwise: down and remove the LV; a device below `zeroedFrom` also gives `ImageWarmFailed`. DRBD's metadata stays on the warm LV: a disk cut from it reads la_size there.
+- The target, if UpToDate, connected to the holder, and with a device size at least the image's la_size (so a short copy is never tagged): add `r-drbd.warm.<snapshot uid>` and `r-drbd.idle.<now>`; `drbdadm down`; clean it (6.9); drop the metadata, from, new and seed tags; `ImageWarmed`. Otherwise: down and remove the LV; a device below la_size also gives `ImageWarmFailed`.
 - The holder: down, then remove its temporary thin snapshot; its snapshot LV is untouched.
-- A warm copy whose device size exceeds the holders' la_size (mixed extent sizes at the source) is complete, since the bytes past la_size are synced zeroes; a disk mixing holder and warm copies of that image then fails the `zeroedFrom` equality and starts as the sync source, which is rare and safe.
+- A warm copy whose device size exceeds the holders' la_size (mixed extent sizes at the source) is complete, since the bytes past la_size are synced zeroes: a disk mixing holder and warm copies of that image still starts without a sync.
 - Once tagged, the warm LV belongs to its Pool's agent for its life: removed only by eviction, never by a Volume or Snapshot deletion, never adopted by a later Volume of the same name. data-safety.md gains this third owner.
 
 ### 8.4 A replica waiting for a copy
@@ -394,7 +392,7 @@ A copy replica that missed the no-sync start already carries the seed tag from i
 
 ### 9.2 Preparation
 
-The steps of 7.2 with the seed tag and no from tag; G from the current size, which a grow may have raised; a failed check drops every tag but `r-drbd.new`, extends the LV and joins empty; the dead tail is zeroed all the same so checksums send nothing for it; S for the second check is the Snapshot's size, and while the Snapshot is `Discovering` the check fails and the join is empty; `ReplicaSeeded` names the node and the copy.
+The steps of 7.2 with the seed tag and no from tag; G from the current size, which a grow may have raised; a copy that cannot be cleaned, or a Snapshot that is `Discovering`, gives an empty join; a clean copy has no dead tail, so checksums send nothing for it; `ReplicaSeeded` names the node and the copy.
 
 ### 9.3 Checksums on the joining connections
 
@@ -457,7 +455,7 @@ Volume:
 - `spec.source.snapshotUid` (controller, required with a source, immutable).
 - `spec.purpose`: `Disk` (default) or `WarmCopy` (controller, immutable; WarmCopy needs a source, replicas 2 and ReadWriteOnce). Why not `role`: it already names replica roles.
 - `spec.assignment` of a WarmCopy Volume is written by the controller at creation.
-- `status.replicas[].copyOf`, `zeroedFrom`, `fallback` (values `NoLocalCopy`, `CopyNotUsable`, `RestoreFailed`, `ProofFailed`, `SnapshotNotFound`, `Unknown`), `seededFrom`; all agent-written from tags. A replica entry names its restore source only by `copyOf`, the Snapshot uid; there is no name-based source field.
+- `status.replicas[].copyOf`, `fallback` (values `NoLocalCopy`, `CopyNotUsable`, `RestoreFailed`, `SnapshotNotFound`, `Unknown`), `seededFrom`; all agent-written from tags. A replica entry names its restore source only by `copyOf`, the Snapshot uid; there is no name-based source field.
 - Ready reasons `WaitingForImageCopy`, `WaitingForPeer`, `SnapshotRetired`, `SnapshotUidMismatch`, `SnapshotLost`; `UnsupportedRestore` also covers a single-replica source.
 
 Snapshot:
@@ -469,7 +467,7 @@ Pool:
 
 StorageClass parameters: `capacity` (`cluster`, `node`). Agent settings: `R_DRBD_IMAGE_LABELS`; `R_DRBD_WARM_EVICT_GRACE_SECS` for tests.
 
-LV tags (next to the existing `r-drbd.new`, `r-drbd.md.<volume uid>.<node id>`, `r-drbd.from.<volume uid>.<snapshot uid>`): `r-drbd.snap.<snapshot uid>.<size bytes>.<source replicas>` on every snapshot LV, `r-drbd.zeroing.<volume uid>.<la bytes>`, `r-drbd.zeroed.<volume uid>.<la bytes>`, `r-drbd.seed.<volume uid>.<snapshot uid>`, `r-drbd.warm.<snapshot uid>`, `r-drbd.idle.<unix seconds>`. Any path that makes an LV new again, or leaves it behind, drops every tag of this design except the warm tag. Uids are 36-character UUIDs.
+LV tags (next to the existing `r-drbd.new`, `r-drbd.md.<volume uid>.<node id>`, `r-drbd.from.<volume uid>.<snapshot uid>`): `r-drbd.snap.<snapshot uid>.<size bytes>.<source replicas>` on every snapshot LV, `r-drbd.cleaning.<la bytes>` on a snapshot LV being cleaned, `r-drbd.clean.<la bytes>` on a clean one and on every LV cut from it, `r-drbd.seed.<volume uid>.<snapshot uid>`, `r-drbd.warm.<snapshot uid>`, `r-drbd.idle.<unix seconds>`. Any path that makes an LV new again, or leaves it behind, drops every tag of this design except the warm tag. Uids are 36-character UUIDs.
 
 Events: `RestoreFullSync`, `RestorePeerMissing`, `ReplicaSeeded`, `ReplicaFullSync`, `PlacedOffSchedulerNode` (Volume); `ImageRetired`, `ImageCopiesDiffer`, `ImageDiscoveryIncomplete`, `ImageLost`, `SnapshotLvConflict`, `ImageWarming`, `ImageWarmed`, `ImageWarmFailed`, `ImageWarmRefused` (Snapshot); `ImageOrphanLv`, `ImageEvicted`, `DeletionWaitsForDiscovery` (Pool); `ImageLabelsCapped` (Node). One per transition; the per-replica ones once per replica at its check.
 
@@ -487,13 +485,15 @@ RBAC: the agent patches Nodes and creates Events; the controller creates, patche
 6. No node health label. A node whose DRBD or LVM is broken while kubelet is healthy already raises a Node Event; adding a topology term later costs nothing.
 7. Storage following a migrated VM is not part of this design. With the manager's node preference it would serve only VMs that fall through on every drain, at the cost of reading the whole disk on two nodes per move; revisited after the measurements of section 14.
 8. Image node labels off by default; the lineage rule is specified so turning them on is a switch.
-9. The restore at full size: every replica starts at the requested size with its dead tail zeroed, proven by tags, a flush and equal zero starts. A restore at the image size followed by a synced grow would walk the grown area at the resync rate, about 6 s per GiB measured, so a 2 GiB cloud image into a 40 GiB disk would wait about 4 minutes; sizing images at the disk size would multiply copies by size class. Grows of in-use volumes are synced.
+9. The restore at full size: every replica starts at the requested size, cut from a clean image copy, proven by the copies' digests and the clean tag. A restore at the image size followed by a synced grow would walk the grown area at the resync rate, about 6 s per GiB measured, so a 2 GiB cloud image into a 40 GiB disk would wait about 4 minutes; sizing images at the disk size would multiply copies by size class. Grows of in-use volumes are synced.
 10. Per-node capacity is built as the class parameter `capacity`, default `cluster`. The VM class sets `node` once the read-latency measurement shows that locality at birth is worth keeping new VMs off nodes with full Pools.
 11. A `purpose` field on Volume rather than a separate kind: one store, one allocator, one placement path.
 12. A restored claim is usable only after every replica's first sync. In the designed steady state every replica is a proven copy and the claim is immediate anyway; the early form would add a Degraded-from-birth state whose quorum behaviour is unmeasured, and it can become a class parameter later.
 13. Holder copies are proven identical by a content digest, not assumed from the round or from a quiet window. Under live buffered writes a page can reach the local disk and the peer in two versions, and a writer that dies first leaves the split for good; a quiet window bounds only the host's writeback. The digest costs one read of the allocated bytes per holder and catches every cause.
 14. No fallback isolation: a replica without a copy comes up like any other, and the no-sync start runs only when every assigned replica is connected and proven; otherwise the initial node is the sync source with checksums on every copy connection. Isolation with a relaxed start rule was the alternative; the strict rule is race-free without a gate, and a forced start no longer thickens proven replicas, so isolation would only save them a checksum read pass.
 15. A lost Snapshot status is rebuilt from tags on the snapshot LVs, detected by a finalizer without a phase, and never answered with a new round. A label on the Snapshot would be a second, editable record that can disagree with the disks; a new round would put new data under a VolumeSnapshot the user may have seen ready, and could mix old copies with fresh ones.
+16. The dead tail is zeroed once, in the image copy, not in each disk cut from it. Per disk it needs its own proof of where the zeroes start, a resume table, and a guard against zeroing live metadata; in the copy it is done once, no live metadata is near, and warm copies and repairs start from the same clean copies. The cost is one write to an image: bounded by the superblock's own sizes, past the data only, checked by the digest.
+17. DRBD metadata stays internal. In an LV of its own it would leave no dead tail, but every replica of every volume would then be two LVs that a crash or a hand can pull apart, and old metadata beside newer data can hide a needed resync.
 
 ## 13. Not in this design
 
@@ -501,7 +501,7 @@ RBAC: the agent patches Nodes and creates Events; the controller creates, patche
 - Storage following a migrated VM (decision 7). If it ever comes: a class parameter, add a seeded replica on the VM's node on publish, trim one unattached replica after a dwell, never below the replica count, never during a migration, one move per node at a time, best effort; it would be the one exception to the rule that r-drbd never moves replicas on its own.
 - A node health label required by replicated volumes (decision 6). If it comes: never from NodeGetInfo, removed only on a positive failure, with hysteresis; no taint, since a taint repels every pod.
 - A scheduler extender, a second scheduler, a pod-mutating webhook (it rewrites specs owned by the VM manager or by GitOps), node-name affinity on replicated volumes (hard and immutable, stale after any move, and it stalls a drain when both replica nodes are unavailable), a PV annotation mirroring the replica nodes (PVs belong to the external provisioner; a manager needs one read rule instead).
-- A per-volume node label (one label per disk on every node), a list of copies on the Snapshot (warm copies are Pool contents), a retained flag (the Retired phase says it), a DRBD device size in the acks (holders one extent apart already record the same la_size; only a warm copy cut from the larger holder differs, 8.3).
+- A per-volume node label (one label per disk on every node), a list of copies on the Snapshot (warm copies are Pool contents), a retained flag (the Retired phase says it), a DRBD device size in the acks (holders one extent apart already record the same la_size).
 - Limiting a join's resync to the disk's changed ranges by crafting DRBD metadata; rejected. Using thin_delta to drive a range-limited resync is a study item with the default answer no.
 - Moving the initial node of a restore to another copy replica while it is down: a later liveness item.
 - Fallback isolation: keeping a replica without a copy disconnected until the proven replicas have started, which allowed a start rule that ignores unconnected peers. Dropped together with that rule for the strict rule of 7.5, which is race-free without a gate; it can return as an optimization if the checksum pass proves costly on large disks.
@@ -512,7 +512,7 @@ Each result goes into this document before the step it gates; the list shrinks a
 
 - Read latency inside a VM, local replica against a network attachment: random 4k and sequential 1 MiB reads at p50 and p99, a boot and a package install, fixed guest memory, cold and warm. KubeVirt runs QEMU with cache none on block, so the guest page cache is the only cache and a re-read crosses the network only on a guest miss. Decides the value of locality, the copy rank at birth, the `capacity` default and whether follow is ever revisited. The bar: p50 read latency at least twice lower, or a VM-like load at least 20 percent shorter, cold.
 - The checksum resync: a 10 GiB image plus a 500 MiB delta, a seed cut from a copy, bytes on the wire, time, allocation on the target, verify clean, at DRBD's default and a raised rate limit, VM latency during it, sha256 against crc32c; whether DRBD refuses a connect whose ends disagree on `csums-alg` or `verify-alg`, and whether a live change needs a reconnect; which configuration section carries the per-peer-device rate options and which end's values the resync uses.
-- The no-grow restore: a zero-range write then fdatasync then a hard reset reads zero (needs a host whose hard reset is allowed); three diskful replicas with one never up: the quorum each reports before and after the start.
+- The no-grow restore: a cleaning then a hard reset reads zero past la_size (needs a host whose hard reset is allowed); three diskful replicas with one never up: the quorum each reports before and after the start.
 - The checksum pass of a forced start: its rate at DRBD's default and raised controller settings; whether unmapped zero ranges count against the rate limit; the source's CPU and read amplification with two checksum targets; digest bytes on the wire per GiB. From the measured 8 GiB zero sync at about 170 MiB/s: minutes per 40 GiB at the default pace, tens of seconds at a raised pace bound by hashing.
 - The holder digest: time for a 10 GiB image with 3 GiB allocated and for 100 GiB with 30 GiB; the 2-minute wait bound against it.
 - Divergence under live writes: compare holder copies only with IO suspended on every node or through verify, never by reading the two nodes at different moments; the same round under a buffered writer inside a VM; whether any difference outlives one minute without a writer.
@@ -549,8 +549,8 @@ Status recovery:
 - A snapshot taken before tags existed: refused as an image, and its delete removes its LVs.
 
 No-grow restore:
-- Host tests: the dump-md parser on captured output; the preparation sequence with a crash injected after each step, converging without touching live metadata; an LV with a metadata tag never zeroed; the peer classes and the first-data decision from cached and live entries; G never below the image; the seed tag removed only at the first UpToDate.
-- A 2 GiB image into a 40 GiB disk, two replicas: Ready within 10 s, under 8 MiB received per replica, no resync, verify clean, every replica equal to the image over [0, la_size) and zero past it, the image copy's checksum unchanged.
+- Host tests: the dump-md parser on captured output; the cleaning with a crash injected at each step, converging to the same digest, the source volume's own metadata untouched; the preparation cut short after its lvcreate; the peer classes and the first-data decision from cached and live entries; G never below the image; the seed tag removed only at the first UpToDate.
+- A 2 GiB image into a 40 GiB disk, two replicas: Ready within 10 s, under 8 MiB received per replica, no resync, verify clean, every replica equal to the image over [0, la_size) and zero past it, the clean image copy's checksum unchanged.
 - Fallback with one copy removed: the restore starts as the sync source; the proven peers keep an allocation near the image's share (checksums), the fallback reaches the image's share, verify clean, the Event names the reason.
 - A copy that connects before its entry shows its proof is waited for, and the start is the clear-bitmap.
 - Every peer proven with digests pending: the start waits up to 2 minutes, the clear-bitmap on true, else the sync source; false gives the sync source at once.
@@ -585,7 +585,7 @@ Placement:
 
 ## 16. Documentation
 
-- snapshots.md and data-safety.md: a replicated restore starts at its requested size with no grow and no sync; the proof in plain words (each replica's copy is tagged at creation, the old metadata area is zeroed and flushed, the replicas agree on where the image ends); a replica that cannot use its copy starts empty and is copied in full, and the copies then sync with checksums, so they stay thin; every later grow syncs; a warm copy as the third owner of an LV; deleting a VolumeSnapshot keeps the image while disks use it.
+- snapshots.md and data-safety.md: a replicated restore starts at its requested size with no grow and no sync; the proof in plain words (each image copy is cleaned of its old metadata and hashed once, and every replica is cut from a clean copy); a replica that cannot use its copy starts empty and is copied in full, and the copies then sync with checksums, so they stay thin; every later grow syncs; a warm copy as the third owner of an LV; deleting a VolumeSnapshot keeps the image while disks use it.
 - pools.md: no restore exemption; warm copies, their budget and eviction; retained bytes.
 - volumes.md: the `capacity` parameter.
 - operations.md: repairs and evictions from an image copy.

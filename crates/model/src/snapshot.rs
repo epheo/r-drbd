@@ -215,8 +215,8 @@ pub struct SnapshotAck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 64))]
     pub digest: Option<String>,
-    /// The source's DRBD device size, read from the snapshot LV's own
-    /// superblock: the range the digest covers.
+    /// The source's DRBD device size: the range the digest covers. The
+    /// holder checked that only zeroes follow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_bytes: Option<u64>,
     #[serde(default)]

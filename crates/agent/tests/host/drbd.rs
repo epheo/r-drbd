@@ -1487,13 +1487,81 @@ async fn drbd_blocked_port_is_reported() {
     assert!(!lv_names(&lvm()).await.iter().any(|n| n.starts_with("rw-")));
 }
 
-/// Holder digests of real snapshot LVs of an idle two-replica volume:
-/// equal on both copies and on a second read, over the DRBD device size
-/// their superblock recorded, and different once one byte of one copy
-/// changed. Each read leaves the snapshot LV inactive.
+/// Fails every command once `left` LVM changes ran: an agent killed there.
+#[derive(Debug)]
+struct DiesAfter {
+    left: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl agent::Exec for DiesAfter {
+    async fn run(
+        &self,
+        argv: &[String],
+        mode: agent::ExecMode,
+    ) -> Result<agent::Output, agent::ExecError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dead = if argv[0] == "lvchange" {
+            self.left
+                .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .is_err()
+        } else {
+            self.left.load(Relaxed) == 0
+        };
+        if dead {
+            let e = std::io::Error::other("killed");
+            return Err(agent::ExecError::Spawn(argv[0].clone(), e));
+        }
+        super::exec().run(argv, mode).await
+    }
+}
+
+const COPY_UID: &str = "uid-dg";
+
+fn cleaning(lv: &str) -> agent::clean::Job {
+    agent::clean::Job {
+        uid: COPY_UID.into(),
+        snapshot: "dg".into(),
+        vg: VG.into(),
+        lv: lv.into(),
+    }
+}
+
+async fn copy_of(origin: &str, copy: &str) {
+    let tag = agent::storage::snap_tag(COPY_UID, 256 * MIB, 2);
+    lvm().snapshot(VG, origin, copy, &[&tag]).await.unwrap();
+}
+
+/// The end of the data that the copy's clean tag records.
+async fn clean_from(lv: &str) -> Option<u64> {
+    let tags = lvm().tags(VG).await.unwrap().remove(lv).unwrap();
+    agent::storage::tagged_bytes(&tags, agent::storage::CLEAN_TAG_PREFIX)
+}
+
+async fn permission(lv: &str) -> String {
+    sh(&[
+        "lvs",
+        "--noheadings",
+        "-o",
+        "lv_permissions",
+        &format!("{VG}/{lv}"),
+    ])
+    .await
+    .stdout
+    .trim()
+    .to_owned()
+}
+
+/// Snapshot LVs of a live two-replica volume, cleaned of their DRBD metadata:
+/// - equal on both copies, over the DRBD device size of their superblock,
+///   with only zeroes after it;
+/// - the same after a kill at every step;
+/// - the volume they came from keeps its own metadata;
+/// - each ends inactive and read-only.
 #[tokio::test]
 #[ignore = "needs root, DRBD 9 and the test VG"]
-async fn drbd_snapshot_digests() {
+async fn drbd_snapshot_copies_are_cleaned_and_hashed() {
+    use agent::clean::{Cleaner, LvCleaner, zero_range};
     use agent::digest::{Hasher, LvHasher};
     assert_enabled();
     drbd_clean(EVERY).await;
@@ -1508,19 +1576,84 @@ async fn drbd_snapshot_digests() {
     })
     .await;
     write_payload("rw-a", A.minor).await;
+    let end = sectors(A.minor) * 512;
     let l = lvm();
-    for r in ["rw-a", "rw-b"] {
-        l.snapshot(VG, r, &format!("{r}+dg"), &[]).await.unwrap();
-    }
+    copy_of("rw-a", "rw-a+dg").await;
+    copy_of("rw-b", "rw-b+dg").await;
+
+    // The dump the superblock parser reads, for its fixture.
+    l.activate_snapshot(VG, "rw-b+dg").await.unwrap();
+    let argv = drbd::argv::dump_md(&format!("/dev/{VG}/rw-b+dg"));
+    let dump = sh(&argv.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    l.deactivate(VG, "rw-b+dg").await.unwrap();
+    let head: Vec<&str> = dump
+        .stdout
+        .lines()
+        .filter(|l| !l.starts_with(' ') && !l.starts_with("peer[") && !l.starts_with('}'))
+        .take(40)
+        .collect();
+    println!("dump-md ({:?}):\n{}", dump.exit_code, head.join("\n"));
+    let md = drbd::parse_md(&dump.stdout).unwrap();
+    assert_eq!(md.la_bytes, end, "the DRBD device size");
+
     let hasher = LvHasher::new(h.exec.clone());
-    let first = hasher.digest(VG, "rw-a+dg").await.unwrap();
-    let again = hasher.digest(VG, "rw-a+dg").await.unwrap();
-    let peer = hasher.digest(VG, "rw-b+dg").await.unwrap();
-    println!("digests: {first:?} {again:?} {peer:?}");
-    assert_eq!(first, again, "a second read");
+    let e = hasher.digest(VG, "rw-a+dg", end).await.unwrap_err();
+    println!("not clean: {e}");
+    assert!(e.contains("holds data past it"), "{e}");
+
+    let cleaner = LvCleaner::new(h.exec.clone(), zero_range);
+    for lv in ["rw-a+dg", "rw-b+dg"] {
+        cleaner.clean(&cleaning(lv)).await.unwrap();
+        assert_eq!(clean_from(lv).await, Some(end));
+        assert_eq!(permission(lv).await, "read-only");
+        assert!(!lv_active(lv).await);
+    }
+    let first = hasher.digest(VG, "rw-a+dg", end).await.unwrap();
+    let peer = hasher.digest(VG, "rw-b+dg", end).await.unwrap();
+    println!("digests: {first:?} {peer:?}");
     assert_eq!(first, peer, "the other copy");
-    assert_eq!(first.bytes, sectors(A.minor) * 512, "the DRBD device size");
     assert!(!lv_active("rw-a+dg").await && !lv_active("rw-b+dg").await);
+
+    // The volume's own metadata lies in the same chunks, unshared by the
+    // write: DRBD still reads it from the disk.
+    for m in [A, B] {
+        let argv = drbd::argv::dump_superblock(m.minor, &format!("/dev/{VG}/{}", m.res));
+        let out = sh(&argv.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        assert!(drbd::slot_holders(&out.stdout).is_ok(), "{out:?}");
+    }
+
+    // Killed after each LVM change, then once more with half the write done.
+    let mut kills = 0;
+    loop {
+        copy_of("rw-a", "rw-a+kill").await;
+        let dies = Arc::new(DiesAfter { left: kills.into() });
+        let killed = LvCleaner::new(dies, zero_range)
+            .clean(&cleaning("rw-a+kill"))
+            .await;
+        cleaner.clean(&cleaning("rw-a+kill")).await.unwrap();
+        assert_eq!(clean_from("rw-a+kill").await, Some(end), "{kills}");
+        assert_eq!(permission("rw-a+kill").await, "read-only");
+        assert!(!lv_active("rw-a+kill").await);
+        let again = hasher.digest(VG, "rw-a+kill", end).await.unwrap();
+        assert_eq!(again, first, "killed after {kills} changes");
+        l.remove(VG, "rw-a+kill").await.unwrap();
+        if killed.is_ok() {
+            break;
+        }
+        kills += 1;
+    }
+    println!("killed after each of {kills} changes");
+    assert!(kills >= 9, "{kills}");
+    copy_of("rw-a", "rw-a+kill").await;
+    let half = LvCleaner::new(h.exec.clone(), |dev, from, to| {
+        zero_range(dev, from, from + (to - from) / 8192 * 4096)?;
+        Err(std::io::Error::other("killed"))
+    });
+    half.clean(&cleaning("rw-a+kill")).await.unwrap_err();
+    assert_eq!(clean_from("rw-a+kill").await, None);
+    cleaner.clean(&cleaning("rw-a+kill")).await.unwrap();
+    let again = hasher.digest(VG, "rw-a+kill", end).await.unwrap();
+    assert_eq!(again, first, "half written");
 
     // A hash thread gets the idle IO class.
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1535,59 +1668,32 @@ async fn drbd_snapshot_digests() {
     let (set, shown) = rx.await.unwrap();
     assert_eq!((set, shown.trim()), (Ok(()), "idle"));
 
-    // The dump the la-size parser reads, for its fixture.
-    let dev = format!("/dev/{VG}/rw-b+dg");
-    let lv = format!("{VG}/rw-b+dg");
-    assert_eq!(sh(&["lvchange", "-ay", "-K", &lv]).await.exit_code, Some(0));
-    let argv = drbd::argv::dump_md(&dev);
-    let dump = sh(&argv.iter().map(String::as_str).collect::<Vec<_>>()).await;
-    let head: Vec<&str> = dump
-        .stdout
-        .lines()
-        .filter(|l| !l.starts_with(' ') && !l.starts_with("peer[") && !l.starts_with('}'))
-        .take(40)
-        .collect();
-    println!(
-        "dump-md ({:?}):\n{}\nstderr: {}",
-        dump.exit_code,
-        head.join("\n"),
-        dump.stderr
-    );
-    assert_eq!(drbd::la_size(&dump.stdout), Ok(first.bytes));
-
-    // One byte of b's copy, inside the payload, made different; the
-    // snapshot LV is read-only, so writable for the edit only.
+    // One byte of b's copy, inside the payload, made different.
     let at = PAYLOAD / 2;
-    for args in [&["-an"][..], &["-prw"], &["-ay", "-K"]] {
-        let argv: Vec<&str> = ["lvchange"]
-            .into_iter()
-            .chain(args.iter().copied())
-            .chain([lv.as_str()])
-            .collect();
-        assert_eq!(sh(&argv).await.exit_code, Some(0), "{argv:?}");
-    }
+    let dev = format!("/dev/{VG}/rw-b+dg");
+    l.set_writable(VG, "rw-b+dg", true).await.unwrap();
+    l.activate_snapshot(VG, "rw-b+dg").await.unwrap();
     let flip = format!(
         "b=$(dd if={dev} bs=1 skip={at} count=1 status=none | od -An -tu1 | tr -d ' '); printf \"$(printf '\\\\%03o' $(( (b + 1) % 256 )))\" | dd of={dev} bs=1 seek={at} count=1 conv=notrunc,fsync status=none"
     );
     let out = sh(&["sh", "-c", &flip]).await;
     assert_eq!(out.exit_code, Some(0), "{out:?}");
-    for arg in ["-an", "-pr"] {
-        assert_eq!(sh(&["lvchange", arg, &lv]).await.exit_code, Some(0));
-    }
-    let altered = hasher.digest(VG, "rw-b+dg").await.unwrap();
+    l.deactivate(VG, "rw-b+dg").await.unwrap();
+    l.set_writable(VG, "rw-b+dg", false).await.unwrap();
+    let altered = hasher.digest(VG, "rw-b+dg", end).await.unwrap();
     println!("altered: {altered:?}");
     assert_ne!(altered.hex, first.hex);
-    assert_eq!(altered.bytes, first.bytes);
     assert!(!lv_active("rw-b+dg").await);
-    assert_eq!(hasher.digest(VG, "rw-a+dg").await.unwrap(), first);
 
-    // No superblock, no digest; the LV still ends inactive.
-    l.create(VG, super::THIN, "rw-e", 8 * MIB, &[])
+    // No superblock: nothing is written.
+    l.create(VG, super::THIN, "rw-e", 260 * MIB, &[])
         .await
         .unwrap();
-    l.snapshot(VG, "rw-e", "rw-e+dg", &[]).await.unwrap();
-    let e = hasher.digest(VG, "rw-e+dg").await.unwrap_err();
+    copy_of("rw-e", "rw-e+dg").await;
+    let e = cleaner.clean(&cleaning("rw-e+dg")).await.unwrap_err();
     println!("without metadata: {e}");
+    assert_eq!(clean_from("rw-e+dg").await, None);
+    assert_eq!(permission("rw-e+dg").await, "read-only");
     assert!(!lv_active("rw-e+dg").await);
 
     for m in [&mut *a, &mut *b] {
