@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "csi",
@@ -353,7 +353,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "controller"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agent",
  "base64 0.23.1",
@@ -404,7 +404,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "csi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "drbd-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror",
 ]
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "lvm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "k8s-openapi",
  "kube",
@@ -1569,7 +1569,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "placer"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "portable-atomic"
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "r-drbd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "agent",
  "clap",

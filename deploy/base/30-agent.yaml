@@ -26,7 +26,7 @@ spec:
         - operator: Exists
       containers:
         - name: agent
-          image: ghcr.io/epheo/r-drbd:v0.1.0
+          image: ghcr.io/epheo/r-drbd:v0.1.1
           imagePullPolicy: IfNotPresent
           args: ["agent"]
           securityContext:
